@@ -4,21 +4,13 @@ English · [简体中文](README.zh-CN.md)
 
 Coordinate Antigravity CLI (AGY), Claude Code and Codex CLI in [Rex](https://www.superlogical.com/rex/docs/automate/agent-skill) from your current conversation, including Codex Desktop. **The caller stays in charge.** Reuse agents already working on the project and start only the ones you need.
 
+![AGY adds Claude Code and Codex CLI in two panes, then verifies their independent findings.](assets/review-en.gif)
+
+*30-second simulation with a fictional API and sample findings.*
+
 Suppose AGY is the only terminal open in Rex. Try this in that conversation.
 
 > Use rex-collab to put Claude Code and Codex CLI to my right. Have each independently review this branch against main, read-only. Keep their findings separate until both finish. Check disagreements and report issues by severity with file and line references.
-
-With enough room, the original terminal stays on the left.
-
-```text
-┌────────────────────┬────────────────────┐
-│                    │ Claude Code        │
-│ AGY                │ reviewer-cc        │
-│ coordinator        ├────────────────────┤
-│                    │ Codex CLI          │
-│                    │ reviewer-codex     │
-└────────────────────┴────────────────────┘
-```
 
 This unofficial skill uses the official `rex` skill for terminal operations. It adds team selection, task handoffs and result verification. No separate MCP server or message relay is required.
 

@@ -4,21 +4,13 @@
 
 让当前对话在 [Rex](https://www.superlogical.com/rex/docs/automate/agent-skill) 里组队，协调 Antigravity CLI（AGY）、Claude Code（CC）和 Codex CLI。你也可以从 Codex Desktop 发起协作。**谁发起，谁主控。已有成员优先复用，缺谁补谁。**
 
+![AGY 在右侧补齐 Claude Code 和 Codex CLI，分别只读评审，再由 AGY 核对两份结果。](assets/review-zh.gif)
+
+*30 秒模拟演示，项目和评审结果均为虚构示例。*
+
 假设你在 Rex 里只开了一个 AGY，正在看一个准备合并到 `main` 的分支。直接告诉它：
 
 > 用 rex-collab，在当前窗口右边补一个 Claude Code 和一个 Codex CLI。让它们各自只读评审当前分支相对 main 的改动，互相不看结论。你核对分歧，按严重程度列出问题和对应的文件行号。
-
-窗口空间足够时，预期布局如下。AGY 留在原处，两个评审者分别在自己的终端里工作。
-
-```text
-┌────────────────────┬────────────────────┐
-│                    │ Claude Code        │
-│ AGY                │ reviewer-cc        │
-│ coordinator        ├────────────────────┤
-│                    │ Codex CLI          │
-│                    │ reviewer-codex     │
-└────────────────────┴────────────────────┘
-```
 
 `rex-collab` 是非官方 Skill。它复用官方 `rex` 的终端操作，在此基础上约定分工、回报和验收。普通终端操作继续用 `rex`。无需额外的 MCP 服务或消息中转进程。
 
