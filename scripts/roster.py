@@ -43,6 +43,21 @@ def ownership(rows):
         owners[role] = resolved
 
 
+def watch_row(team, watch):
+    old = required(watch, "task")
+    if watch["role"] == "lead":
+        row = team["lead"]
+    elif watch["role"] == "worker":
+        row = next((m for m in team["members"] if m["task"] == old), None)
+    else:
+        raise ValueError("Unknown replacement role")
+    if (not row or row["writes"] or row.get("via") != "rex" or row["task"] != old
+            or row["member"] != full_id(watch["source"], "block")
+            or row["session"] != full_id(watch["session"], "session")):
+        raise ValueError("Expected a bound read-only Rex assignment")
+    return row
+
+
 def validate(team, *, bound=False):
     members = team["members"]
     if not isinstance(members, list) or not members:
@@ -61,8 +76,13 @@ def validate(team, *, bound=False):
         active.add(endpoint)
     if "task" in lead:
         tickets.add(required(lead, "task"))
-    if "previous" in watch:
-        tickets.add(watch["previous"]["task"])
+    if "previous" in watch or watch.get("state") == "reported":
+        previous = watch.get("previous")
+        if (watch.get("state") != "reported" or not previous
+                or previous["member"] not in reserved or previous["task"] in tickets):
+            raise ValueError("Invalid replacement history")
+        watch_row(team, watch)
+        tickets.add(required(previous, "task"))
     for member in members:
         required(member, "scope")
         required(member, "check")
@@ -91,7 +111,6 @@ def validate(team, *, bound=False):
         raise ValueError("Native assignment conflicts with rex-only")
     if mode == "hybrid" and routes != {"native", "rex"}:
         raise ValueError("Hybrid requires both native and Rex workers")
-
 
     for member in members:
         terms = {k: member[k] for k in ("role", "via", "scope", "check", "writes")}
@@ -138,16 +157,7 @@ def takeover(team):
     ticket = required(event, "ticket")
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", ticket) or ticket == old:
         raise ValueError("Invalid replacement ticket")
-    if watch["role"] == "lead":
-        row = team["lead"]
-    elif watch["role"] == "worker":
-        row = next((m for m in team["members"] if m["task"] == old), None)
-    else:
-        raise ValueError("Unknown replacement role")
-    if (not row or row["writes"] or row.get("via") != "rex" or row["task"] != old
-            or row["member"] != full_id(watch["source"], "block")
-            or row["session"] != full_id(watch["session"], "session")):
-        raise ValueError("Expected a bound read-only Rex assignment")
+    row = watch_row(team, watch)
     target = full_id(watch.pop("standby"), "block")
     if team.get("standby") == target:
         del team["standby"]

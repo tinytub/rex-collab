@@ -173,3 +173,21 @@ class RosterTests(unittest.TestCase):
             team["handoff"][key] = team["failover"]["task"] if key == "ticket" else "submitted"
             with self.assertRaises(ValueError):
                 roster["takeover"](team)
+
+    def test_reconcile_revalidates_replacement_binding(self):
+        for role in ("lead", "worker"):
+            for key in ("role", "task", "source", "session", "previous"):
+                with self.subTest(role=role, key=key):
+                    team = roster["takeover"](self.handoff(role))
+                    watch = team["failover"]
+                    if key == "role":
+                        watch[key] = "worker" if role == "lead" else "lead"
+                    elif key == "task":
+                        row = team["lead"] if role == "lead" else team["members"][0]
+                        row["task"] = watch["previous"]["task"]
+                    elif key == "previous":
+                        del watch[key]
+                    else:
+                        watch[key] = "unrelated"
+                    with self.assertRaises(ValueError):
+                        reconcile(team)
