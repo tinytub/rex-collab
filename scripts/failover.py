@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import runpy
 import secrets
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -18,6 +19,7 @@ import time
 helpers = runpy.run_path(str(Path(__file__).with_name("wait-team.py")))
 full_id = helpers["full_id"]
 read_rex = helpers["read_rex"]
+DEFAULT_ROOT = Path(tempfile.gettempdir()) / f"rex-collab-{os.getuid()}"
 TASK = r"[A-Za-z0-9_-]{1,64}"
 QUOTA = re.compile(
     r"(?:(?:you have |you've )?(?:exceeded|reached) (?:your |the )?(?:model |usage )?quota"
@@ -92,23 +94,30 @@ def standby(deadline, session, block):
             (app == "claude-code" and re.fullmatch(r"claude|[0-9]+(?:\.[0-9]+){2}", identity[2])),
             "Unexpected standby executable")
     lines = screen(deadline, session, block)
-    check_prompt(identity[0], lines)
+    check_prompt(app, lines)
+    if app == "claude-code":
+        # These two startup hints disappear together without a user action.
+        lines = [re.sub(r" · ← for agents$", "", line) for line in lines
+                 if not re.fullmatch(r"● (?:low|medium|high|max) · /effort", line)]
     return identity, record["updated_at"], hashlib.sha256("\n".join(lines).encode()).digest()
 
 
-def current_turn(lines, task):
+def current_turn(lines, task, digest=None):
     for i in range(len(lines) - 1, -1, -1):
         if lines[i].startswith("> "):
-            require(lines[i].startswith(f"> [{task}] "), "Wrong source task")
+            if digest:
+                require(prompt_digest(lines[i]) == digest, "Source turn changed")
+            else:
+                require(lines[i].startswith(f"> [{task}] "), "Wrong source task")
             return lines[i + 1:]
     raise ValueError("Source prompt not visible")
 
 
-def native_quota(record, lines, task):
+def native_quota(record, lines, task, digest=None):
     # A discussion, pasted prompt or an old error is not a terminal failure.
     if record["state"] != "error":
         return False
-    output = current_turn(lines, task)
+    output = current_turn(lines, task, digest)
     message = (record.get("msg") or "").strip()
     if message:
         return bool(QUOTA.fullmatch(message))
@@ -139,8 +148,8 @@ def monitor(args, root, brief):
     target = full_id(args.standby, "block")
     require(source != target and target != os.getenv("REX_BLOCK"), "Invalid standby")
     require(re.fullmatch(TASK, args.task) and args.timeout > 0, "Invalid task or timeout")
-    require(brief.strip() and len(brief) <= 4096 and all(c.isprintable() or c == "\n" for c in brief),
-            "Expected a short, plain text handoff on stdin")
+    validate_brief(brief)
+    digest = getattr(args, "turn_digest", None)
     deadline = time.monotonic() + args.timeout
     endpoint = json.loads(read_rex(deadline, "whoami", "--json"))["endpoint"]
     require(endpoint.startswith("unix://"), "Local Rex only")
@@ -152,6 +161,12 @@ def monitor(args, root, brief):
         origin, initial = status(deadline, session, source)
         require(origin[0] == "antigravity" and origin[2] == "agy" and
                 initial["state"] in ("idle", "working", "done"), "Expected a new AGY turn")
+        if getattr(args, "before_dispatch", False):
+            require(initial["state"] != "working", "AGY is already busy")
+        if digest:
+            require(args.role == "lead" and source == os.getenv("REX_BLOCK") and initial["state"] == "working",
+                    "Expected the current AGY lead")
+            current_turn(screen(deadline, session, source), args.task, digest)
         dest = standby(deadline, session, target)
         # Never replay this task after restart, including an ambiguous send failure.
         with claim.open("x") as f:
@@ -164,7 +179,7 @@ def monitor(args, root, brief):
             state = record["state"]
             if state == "working":
                 if not active:
-                    current_turn(screen(deadline, session, source), args.task)
+                    current_turn(screen(deadline, session, source), args.task, digest)
                     active = True
                     claim.write_text("active")
                     emit("active")
@@ -172,7 +187,7 @@ def monitor(args, root, brief):
                 require(state in ("done", "error", "idle"), "Source requires inspection")
                 # A rejected request may finish between two polls.
                 if not active:
-                    current_turn(screen(deadline, session, source), args.task)
+                    current_turn(screen(deadline, session, source), args.task, digest)
                 break
             time.sleep(1)
 
@@ -183,8 +198,8 @@ def monitor(args, root, brief):
         if hook:
             prompts = [s for s in screen(deadline, session, source) if s.startswith("> ")]
             if prompts:
-                current_turn(prompts, args.task)
-        if not hook and not native_quota(record, screen(deadline, session, source), args.task):
+                current_turn(prompts, args.task, digest)
+        if not hook and not native_quota(record, screen(deadline, session, source), args.task, digest):
             claim.write_text("closed")
             emit("inspect" if state == "error" else "no_handoff")
             return 1 if state == "error" else 0
@@ -211,22 +226,106 @@ def monitor(args, root, brief):
             time.sleep(1)
 
 
+def preference(role):
+    """Only a user-installed policy can opt a team into unattended handoff."""
+    path = Path.home() / ".config/rex-collab/config.toml"
+    if not path.exists():
+        return None
+    if sys.version_info < (3, 11):
+        raise ValueError("Failover configuration requires Python 3.11+")
+    import tomllib
+    with path.open("rb") as f:
+        policy = tomllib.load(f).get("failover", {})
+    require(isinstance(policy, dict), "Invalid failover configuration")
+    if policy.get("enabled", False) is False:
+        return None
+    require(policy.get("enabled") is True and policy.get("mode") == "passive"
+            and policy.get("scope") == "read-only", "Only passive read-only failover is supported")
+    roles = policy.get("roles")
+    order = policy.get("standby_priority")
+    agents = {"codex": "codex", "claude-code": "claude"}
+    require(isinstance(roles, list) and all(r in ("lead", "worker") for r in roles),
+            "Invalid failover roles")
+    require(isinstance(order, list) and order and all(a in agents for a in order),
+            "Invalid standby priority")
+    if role not in roles:
+        return None
+    available = [agents[app] for app in dict.fromkeys(order) if shutil.which(agents[app])]
+    require(available, "No configured standby CLI installed")
+    return available
+
+
+def validate_brief(brief):
+    require(brief.strip() and len(brief) <= 4096 and all(c.isprintable() or c == "\n" for c in brief),
+            "Expected a short, plain text handoff on stdin")
+
+
+def prompt_digest(line):
+    return hashlib.sha256(line.encode()).hexdigest()
+
+
+def live_turn(session, source):
+    deadline = time.monotonic() + 5
+    identity, record = status(deadline, session, source)
+    require(identity[0] == "antigravity" and identity[2] == "agy" and record["state"] == "working",
+            "Expected an active AGY coordinator")
+    lines = screen(deadline, session, source)
+    prompt = next((line for line in reversed(lines) if line.startswith("> ")), None)
+    require(prompt and not prompt.startswith("> Accept-edits mode:"), "AGY prompt not visible")
+    return prompt_digest(prompt)
+
+
+def private_root(root):
+    root.mkdir(mode=0o700, exist_ok=True)
+    require(root.is_dir() and not root.is_symlink() and root.stat().st_uid == os.getuid()
+            and not root.stat().st_mode & 0o077, "Use a private state directory")
+
+
+def launch(session, source, standby_id, role, task, brief, digest=None):
+    """Detach from the coordinator. Only status events go to the private log."""
+    private_root(DEFAULT_ROOT)
+    events = task_file(DEFAULT_ROOT, source, task).with_suffix(".jsonl")
+    command = [sys.executable, str(Path(__file__).resolve()), "watch", "--session", session,
+               "--source", source, "--standby", standby_id, "--role", role, "--task", task]
+    if digest:
+        command.extend(["--turn-digest", digest])
+    else:
+        command.append("--before-dispatch")
+    result = dict(role=role, source=source, standby=standby_id, task=task, events=str(events))
+    with events.open("x") as stream:
+        proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=stream, stderr=subprocess.DEVNULL,
+                                start_new_session=True, text=True)
+        with proc.stdin:
+            proc.stdin.write(brief)
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        data = events.read_text()
+        if data.endswith("\n"):
+            event = json.loads(data.splitlines()[-1])
+            if event["state"] != "armed" or not digest:
+                return {**result, **event}
+        if proc.poll() is not None:
+            break
+        time.sleep(0.1)
+    return {**result, "state": "inspect", "reason": "Check watcher events before dispatch"}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--state-dir", type=Path, default=Path(tempfile.gettempdir()) / f"rex-collab-{os.getuid()}")
+    parser.add_argument("--state-dir", type=Path, default=DEFAULT_ROOT)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("stop-hook")
     watch = commands.add_parser("watch")
     for name in ("session", "source", "standby", "task"):
         watch.add_argument("--" + name, required=True)
     watch.add_argument("--role", choices=["lead", "worker"], required=True)
+    watch.add_argument("--before-dispatch", action="store_true", help=argparse.SUPPRESS)
+    watch.add_argument("--turn-digest", help=argparse.SUPPRESS)
     watch.add_argument("--timeout", type=int, default=600)
     args = parser.parse_args()
     root = args.state_dir
     try:
-        root.mkdir(mode=0o700, exist_ok=True)
-        require(root.is_dir() and not root.is_symlink() and root.stat().st_uid == os.getuid()
-                and not root.stat().st_mode & 0o077, "Use a private state directory")
+        private_root(root)
         if args.command == "stop-hook":
             stop_event(root, json.load(sys.stdin))
             return 0

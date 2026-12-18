@@ -1,6 +1,35 @@
 # AGY 被动故障转移
 
-## 先绑定一轮任务
+## 一次授权
+
+Python 3.11+。只认用户设置 `~/.config/rex-collab/config.toml`。项目内同名文件无效。仅在用户授权时配置，关闭改为 `enabled = false`，只影响后续任务。一次只绑定同一台机器、同一 Rex Session、同一目录下的一轮 AGY 只读工作。
+
+```toml
+[failover]
+enabled = true
+mode = "passive"
+roles = ["lead", "worker"]
+standby_priority = ["codex", "claude-code"]
+scope = "read-only"
+```
+
+- 当前 AGY 作为主控执行 `--review-base` 时，脚本对可见的当前请求行取摘要，生成内部任务号。只在原进程仍在工作、请求行可验证时绑定。无需向自己投递。其他已有角色按下面的通用路径处理。
+- 通用组队由调用者理解任务并提供不含凭据、原始对话、身份或本机路径的只读摘要。当前 AGY 主控用 `--session current`、`--read-only lead` 并只列出其他成员。外部主控用 `--member` 指定一个 AGY 和对应角色。即使复用成员，也通过组队入口绑定新一轮。只有普通 `--member` 时仅搭建，不监控。用户限定成员数或不允许新开候补时跳过自动接管。
+
+```sh
+# External coordinator. The caller verifies AGY before dispatching the tagged task.
+python3 "$skill_dir/scripts/create-team.py" demo-review \
+  --member review reviewer agy . --read-only worker --wait-ready 15 <<'BRIEF'
+Read-only review of the current diff against main. Check the API contract in README.md.
+No edits or tests. Report both regressions with evidence in this pane.
+BRIEF
+```
+
+- 监控独立运行，默认 600 秒，包含等待交接和回报的时间。首次请求到绑定之前、监控进程被宿主清理、请求行不可见或实际错误不匹配时不能保证接管。相同的可见请求行无法单靠摘要区分。不要在监控期间向源窗格插入新任务。
+- 候补使用 `agy-standby-codex` 或 `agy-standby-claude` 专用窗口，其他窗格不参与。启动菜单或非空输入会使候补被跳过，保留原窗格供用户处理。首次信任或登录要交给用户。绑定后候补变化则停，不改投。不要把专用标签用于普通任务。
+- 在本机读取返回的 `failover.events` 路径，记录只有状态、票号和简短原因。未见 `armed` 不派发给 AGY。已投递的双评审不重复发送。未见 `active` 不宣称已观察到工作。等待中若源出现错误，先查事件和候补，避免重复工作。候补在自己的窗格回报。
+
+## 单次显式授权的手动流程
 
 1. 适用于本地 macOS / POSIX Rex，同一 Session、同一仓库。操作者先核对源窗格是可信的 AGY、本轮授权角色及候补。只在用户授权的范围启动成员。用普通 `--member` 准备一个专用、空闲的 Codex CLI 或 Claude Code。候补不能是正在接收其他任务的成员。个人菜单、登录、授权、草稿先由用户处理。
 2. 用新任务号（1–64 个 ASCII 字母、数字、下划线或连字符）。例如 Desktop 发给 AGY 的消息从 `[R72] ` 开始，约定 AGY 失去本轮控制权后不自动恢复执行。AGY 是主控时，用户也可直接以此格式开始请求，让 AGY 在有配额时绑定该轮。登记之前的失败无法补救。禁止为了登记向当前执行中的 AGY 发送额外输入。

@@ -124,19 +124,17 @@ python3 -m unittest discover -s tests
 
 ## Passive failover for an AGY turn
 
-> Use rex-collab for a read-only review. Assign AGY as lead and reserve a fresh Codex pane as standby. If AGY exhausts its quota, let Codex take over verification and the final decision once. Never query quota.
+To opt in once for future local, read-only AGY team tasks, add this to `~/.config/rex-collab/config.toml` (Python 3.11+). Missing configuration leaves automatic handoff off.
 
-Opt in before dispatch. A separate [watcher](scripts/failover.py) binds one tagged AGY turn to an idle Codex CLI or Claude Code pane in the same local Rex session and project. From the project directory, run it in a separate process that survives the original turn. Provide the approved, non-sensitive checkpoint on stdin.
-
-```sh
-python3 "$skill_dir/scripts/failover.py" watch --role lead --task R72 \
-  --session "$sid" --source "$agy_block" --standby "$standby_block" \
-  --timeout 600 <<'BRIEF'
-Review the working diff against main. No edits or completed work.
-Verify the documented contract and give a merge decision.
-BRIEF
+```toml
+[failover]
+enabled = true
+mode = "passive"
+roles = ["lead", "worker"]
+standby_priority = ["codex", "claude-code"]
+scope = "read-only"
 ```
 
-After `armed`, start the AGY prompt with `[R72] `. Use fresh task IDs and full Rex IDs. Choose `worker` for an executor whose result goes back to the existing lead. Do not allocate the standby other work. Check `reported` against the ticket in the standby pane. Inspect failures, incomplete replies or timeouts manually. Never auto-retry an uncertain delivery.
+An AGY-led `--review-base` review binds the current request automatically. For other single-project team assignments the skill passes `--read-only lead` or `--read-only worker` and a short safe handoff on stdin. Use `--no-failover` to skip one run. Setup alone never starts a watcher.
 
-The watcher requires an explicit quota failure from a stopped turn. It uses local Rex status and visible errors, or an optional [AGY Stop hook](https://antigravity.google/docs/hooks/?tab=cli) invoking `python3 /absolute/path/to/scripts/failover.py stop-hook`. No hook is installed by default. Both processes must share a private state directory and the hook needs the source REX_BLOCK. Unsupported error formats or missing status can prevent takeover. Read-only instructions do not enforce isolation. Writes and external actions remain paused. See the [operating instructions in Chinese](references/failover.md).
+A separate [watcher](scripts/failover.py) runs for up to 600 seconds and reserves an idle Codex CLI or Claude Code pane. It checks local Rex status and explicit quota errors without querying usage or installing a global hook. Inspect `failover.events` and verify the replacement's ticket in its pane. A failure before binding, missing status or an unrecognized error can prevent handoff. Only one read-only takeover is allowed. Writes remain paused. See the [full procedure](references/failover.md).

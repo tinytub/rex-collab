@@ -124,8 +124,17 @@ python3 -m unittest discover -s tests
 
 ## AGY 配额耗尽时被动接管
 
-> 用 rex-collab 做只读评审，AGY 主控，预留一个空闲 Codex 窗格。AGY 额度耗尽时，允许 Codex 接手一次核验和汇总。不要查询配额。
+在用户级 `~/.config/rex-collab/config.toml` 配置一次，以后直接说“用 rex-collab 组队评审这个 PR”。需要 Python 3.11+。未配置时自动接管默认关闭。
 
-明确授权后，主控在派发前启动[独立监控](scripts/failover.py)，把一轮带任务号的 AGY 请求绑定到同一 Rex 会话、同一项目的空闲 Codex CLI 或 Claude Code。角色 `lead` 接手主控核查和汇总，`worker` 仅接手执行者的任务。候补不能同时承担其他工作。
+```toml
+[failover]
+enabled = true
+mode = "passive"
+roles = ["lead", "worker"]
+standby_priority = ["codex", "claude-code"]
+scope = "read-only"
+```
 
-默认只观察 Rex 的状态和当前错误。可选的 AGY Stop Hook 不会自动安装。仅在原轮次停止、出现明确配额错误并通过身份和输入框检查时，才投递一次预先授权的摘要。普通限流、权限提示和超时不接管。缺少状态、错误格式不受支持或回执不完整时须人工核实。接管只读任务，不自动恢复写入。详见[接管流程](references/failover.md)。
+AGY 主控的双评审命令自动绑定当前请求。其他同仓只读任务由 Skill 传入 `--read-only lead` 或 `--read-only worker` 及最小交接摘要。单次跳过用 `--no-failover`，只组队待命时不启动监控。
+
+[独立监控](scripts/failover.py) 默认运行至多 600 秒，预留 Codex CLI 或 Claude Code 专用候补。仅被动观察本机 Rex 状态与明确的配额错误，不查余额，不安装全局 Hook。接管一次，写入暂停。通过 `failover.events` 查状态，再到候补窗格核实回执。登记前失败、状态缺失或错误格式不匹配可能无法接管。详见[接管流程](references/failover.md)。

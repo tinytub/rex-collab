@@ -13,6 +13,7 @@ import time
 from uuid import uuid4
 
 
+failover = runpy.run_path(str(Path(__file__).with_name("failover.py")))
 APP_NAMES = {"agy": "antigravity", "claude": "claude-code", "codex": "codex"}
 
 
@@ -224,6 +225,48 @@ def extend(view, anchor, groups, *, preflight=False):
     return reused, added
 
 
+def bind_watch(result, apps, source, role, brief, digest):
+    """Only reserve dedicated panes. Never dispatch to an ordinary team member."""
+    sid = result["session_id"]
+    wait = failover["helpers"]["wait"]
+    if not digest:
+        expected = {source: ("antigravity", os.getcwd())}
+        state, blocks = wait(sid, {source: None}, 20, expected=expected)
+        if source in result["added"] and blocks[source]["state"] == "inspect":
+            # A cold CLI may still be replacing its shell during the first observation.
+            time.sleep(1)
+            state, _ = wait(sid, {source: None}, 5, expected=expected)
+        if state != "observed":
+            return dict(state="inspect", reason="Check AGY readiness")
+    skipped = []
+    for app in apps:
+        label = "agy-standby-" + app
+        groups = member_groups([(label, label, app, ".")])
+        reused, added = extend(inspect(sid), source, groups)
+        result["added"].extend(added)
+        result["reused"].update(reused)
+        candidates = [bid for bid, (window, name) in block_ids(inspect(sid)).items()
+                      if name == label and window["label"] == label]
+        if len(candidates) != 1 or candidates != [*reused.values(), *added]:
+            raise ValueError("Standby changed during creation")
+        spare = candidates[0]
+        state, _ = wait(sid, {spare: None}, 20, expected={spare: (APP_NAMES[app], os.getcwd())})
+        if state != "observed":
+            return dict(state="inspect", reason="Check standby readiness", standby=spare)
+        # A startup menu can appear shortly after the first idle status.
+        if added:
+            time.sleep(2)
+        try:
+            failover["standby"](time.monotonic() + 5, sid, spare)
+        except ValueError:
+            skipped.append(spare)
+            continue
+        task = "R" + uuid4().hex[:12]
+        watch = failover["launch"](sid, source, spare, role, task, brief, digest)
+        return dict(watch, skipped=skipped)
+    return dict(state="inspect", reason="No empty standby", skipped=skipped)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     target = parser.add_mutually_exclusive_group(required=True)
@@ -238,7 +281,12 @@ def main():
     parser.add_argument("--preview", action="store_true", help="preview a new team offline")
     parser.add_argument("--wait-ready", type=int, metavar="SECONDS",
                         help="wait up to SECONDS for members to be ready for input")
+    parser.add_argument("--read-only", choices=["lead", "worker"],
+                        help="AGY role for a read-only assignment. Supply its safe brief on stdin.")
+    parser.add_argument("--no-failover", action="store_true", help="skip the user policy for this team")
     args = parser.parse_args()
+    if args.read_only and (args.preview or args.review_base is not None):
+        parser.error("--read-only requires live --member setup")
     if args.review_base is not None:
         if not args.review_base.strip() or args.session != "current" or args.preview or args.wait_ready is not None:
             parser.error("--review-base requires a ref and --session current without --preview or --wait-ready")
@@ -248,6 +296,22 @@ def main():
     if args.wait_ready is not None and args.wait_ready <= 0:
         parser.error("--wait-ready requires a positive number of seconds")
     start = time.monotonic()
+    role = "lead" if args.review_base else args.read_only
+    apps = failover["preference"](role) if role and not args.no_failover else None
+    digest = None
+    if apps:
+        sources = [name for _, name, agent, _ in args.member if agent == "agy"]
+        if len(sources) > 1 or (not sources and (role != "lead" or args.session != "current")):
+            parser.error("Specify one AGY member or use a current AGY lead")
+        if any(Path(cwd).expanduser().resolve() != Path.cwd() for _, _, _, cwd in args.member):
+            parser.error("Automatic handoff requires a single project in the current directory")
+        if args.read_only:
+            if sys.stdin.isatty():
+                parser.error("Supply the read-only brief on stdin")
+            brief = sys.stdin.read(4097)
+            failover["validate_brief"](brief)
+        if any(name.startswith("agy-standby-") for _, name, _, _ in args.member):
+            parser.error("Reserved standby role")
     groups = member_groups(args.member)
     if args.preview:
         if args.session or args.wait_ready is not None:
@@ -270,6 +334,8 @@ def main():
         if args.review_base:
             language = "Chinese" if args.review_language == "zh" else "English"
             review = prepare_review(before, target, groups, args.review_base, language)
+        if apps and not sources:
+            digest = failover["live_turn"](sid, target)
         reused, added = extend(before, target, groups, preflight=bool(args.wait_ready))
     else:
         name = args.name
@@ -296,10 +362,20 @@ def main():
         "blocks": chosen,
         "added": added,
         "reused": reused,
-        "setup_ms": round((time.monotonic() - start) * 1000),
     }
     if args.review_base:
         result["review"] = review
+    if apps:
+        source = chosen[sources[0]] if sources else target
+        if args.review_base:
+            reviewers = ", ".join(f"{chosen[label]} [{task}]" for label, task in review["tasks"].items())
+            brief = (f"Review git diff {review['base']} -- against the project contract. "
+                     f"Reconcile existing reports from {reviewers} in session {sid}. "
+                     f"Do not rerun pending checks. Give the merge decision in {language}.")
+        result["failover"] = bind_watch(result, apps, source, role, brief, digest)
+    elif role:
+        result["failover"] = {"state": "disabled"}
+    result["setup_ms"] = round((time.monotonic() - start) * 1000)
     if args.wait_ready is not None:
         wait_start = time.monotonic()
         expected = {}
@@ -310,6 +386,8 @@ def main():
                 app = APP_NAMES[Path(options["command"][0]).name]
                 expected[chosen[spec["label"]]] = (app, options["cwd"])
         status, ready_blocks = wait(sid, dict.fromkeys(expected), args.wait_ready, expected=expected)
+        if result.get("failover", {}).get("state") == "armed":
+            ready_blocks[source]["task"] = result["failover"]["task"]
         result["ready"] = {
             "status": status,
             "wait_ms": round((time.monotonic() - wait_start) * 1000),
@@ -322,6 +400,8 @@ if __name__ == "__main__":
     try:
         output = main()
         print(json.dumps(output, ensure_ascii=False, indent=2))
+        if output.get("failover", {}).get("state") not in (None, "armed", "active", "disabled"):
+            sys.exit(1)
         if "ready" in output:
             sys.exit({"observed": 0, "attention": 1, "timeout": 124}[output["ready"]["status"]])
     except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as error:

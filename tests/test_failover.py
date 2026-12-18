@@ -106,3 +106,43 @@ class FailoverTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Standby changed"):
             self.simulate(change=True)
         self.send.assert_not_called()
+
+    def test_only_user_policy_can_authorize_roles(self):
+        config = self.root / ".config/rex-collab/config.toml"
+        config.parent.mkdir(parents=True)
+        policy = ('[failover]\nenabled = true\nmode = "passive"\nscope = "read-only"\n'
+                  'roles = ["lead"]\nstandby_priority = ["codex", "claude-code"]\n')
+        with patch.object(Path, "home", return_value=self.root), patch.object(fail.shutil, "which") as which:
+            self.assertIsNone(fail.preference("lead"))
+            config.write_text(policy)
+            self.assertEqual(fail.preference("lead"), ["codex", "claude"])
+            which.side_effect = lambda name: name == "claude"
+            self.assertEqual(fail.preference("lead"), ["claude"])
+            self.assertIsNone(fail.preference("worker"))
+            for old, new in (("passive", "active"), ("read-only", "write"), ("true", "1"),
+                             ("codex", "arbitrary")):
+                config.write_text(policy.replace(old, new))
+                with self.assertRaises(ValueError):
+                    fail.preference("lead")
+            config.write_text(policy.replace("true", "false"))
+            self.assertIsNone(fail.preference("lead"))
+
+    def test_untagged_lead_binds_exact_prompt(self):
+        record = dict(state="error", msg="Quota exceeded")
+        digest = fail.prompt_digest("> review main")
+        self.assertTrue(fail.native_quota(record, ["> review main"], "generated", digest))
+        for lines in ([], ["> review main", "> new task"]):
+            with self.assertRaises(ValueError):
+                fail.native_quota(record, lines, "generated", digest)
+
+    def test_only_transient_claude_hints_can_disappear(self):
+        base = ["Welcome", "───", "❯", "───", "auto mode"]
+        startup = ["Welcome", "● high · /effort", "───", "❯", "───", "auto mode · ← for agents"]
+        state = (("claude-code", 1, "claude", "/bin/claude"), dict(state="idle", updated_at="now"))
+        with patch.object(fail, "status", return_value=state), patch.object(
+                fail, "screen", side_effect=[startup, base, base + ["unexpected"], base + ["Allow this?"]]):
+            before = fail.standby(100, "s", "b")
+            self.assertEqual(before, fail.standby(100, "s", "b"))
+            self.assertNotEqual(before, fail.standby(100, "s", "b"))
+            with self.assertRaises(ValueError):
+                fail.standby(100, "s", "b")

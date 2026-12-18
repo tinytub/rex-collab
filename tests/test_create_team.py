@@ -6,7 +6,7 @@ import os
 from importlib.util import module_from_spec, spec_from_file_location
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts/create-team.py"
@@ -27,6 +27,7 @@ def snapshot(*roles):
 
 class RexTeamTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.dict(team.failover, preference=lambda role: None))
         self.rex = self.enterContext(patch.object(team, "rex"))
         self.enterContext(patch("shutil.which", side_effect=lambda name: "/bin/" + name))
 
@@ -225,3 +226,83 @@ class RexTeamTests(unittest.TestCase):
             with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
                 self.invoke(*args, "--review-base", "main")
         self.rex.assert_not_called()
+
+    def test_worker_and_standby_wait_separately_and_share_dispatch_ticket(self):
+        created = {"session_id": "session:test", "initial_windows": [{"block_ids": ["block:api"]}]}
+        initial = snapshot("api")
+        full = snapshot("api")
+        label = "agy-standby-codex"
+        extra = snapshot(label)["windows"][0]
+        extra["label"] = label
+        full["windows"].append(extra)
+        self.rex.side_effect = [identity, {"sessions": []}, created, initial, initial,
+                                {"block_ids": ["block:" + label]}, full]
+        def launch(sid, source, spare, role, task, brief, digest):
+            self.assertEqual((source, spare, role), ("block:api", "block:" + label, "worker"))
+            self.assertEqual(brief, "approved")
+            self.assertIsNone(digest)
+            return dict(state="armed", task=task)
+        calls = []
+        def ready(sid, targets, timeout, expected):
+            calls.append(list(targets))
+            return "observed", {bid: {"state": "check_input", "task": "other"} for bid in targets}
+        with patch.dict(team.failover, preference=lambda role: ["codex"], launch=launch,
+                        standby=lambda *args: None, helpers={"wait": ready}), \
+                patch("sys.stdin", StringIO("approved")), patch.object(team.time, "sleep"), \
+                patch.object(team.runpy, "run_path", return_value={"wait": ready}):
+            result = self.invoke("backup", "--member", "dev", "api", "agy", ".",
+                                 "--read-only", "worker", "--wait-ready", "10")
+        self.assertEqual(calls, [["block:api"], ["block:" + label], ["block:api"]])
+        self.assertNotIn(label, result["blocks"])
+        self.assertEqual(result["ready"]["blocks"]["block:api"]["task"], result["failover"]["task"])
+        self.assertNotIn("approved", str(result) + str(self.rex.call_args_list))
+
+    def test_setup_and_opt_out_do_not_enroll(self):
+        with patch.dict(team.failover, preference=lambda role: self.fail("unexpected policy lookup")):
+            for extra in ([], ["--read-only", "worker", "--no-failover"]):
+                self.rex.side_effect = [identity, {"sessions": []},
+                                        {"session_id": "session:test",
+                                         "initial_windows": [{"block_ids": ["block:api"]}]}, snapshot("api")]
+                result = self.invoke("backup", "--member", "dev", "api", "agy", ".", *extra)
+                self.assertEqual(result.get("failover", {}).get("state", "disabled"), "disabled")
+
+    def test_empty_brief_stops_before_mutation(self):
+        with patch.dict(team.failover, preference=lambda role: ["codex"]), patch("sys.stdin", StringIO("")):
+            with self.assertRaisesRegex(ValueError, "handoff"):
+                self.invoke("backup", "--member", "dev", "api", "agy", ".", "--read-only", "worker")
+            self.rex.assert_not_called()
+
+    @patch.dict(os.environ, REX_BLOCK="block:lead")
+    def test_default_review_auto_binds_the_live_lead(self):
+        roles = ("claude-reviewer", "codex-reviewer")
+        self.rex.side_effect = [
+            identity, snapshot("lead"), {"foreground": {"name": "agy", "cwd": os.getcwd()}},
+            {"block_ids": ["block:" + role for role in roles]}, snapshot("lead", *roles),
+        ]
+        with patch("subprocess.check_output", return_value="a" * 40), \
+                patch.dict(team.failover, preference=lambda role: ["codex"], live_turn=lambda *a: "digest"), \
+                patch.object(team, "bind_watch", return_value={"state": "active"}) as bind:
+            result = self.invoke("--session", "current", "--review-base", "main")
+        self.assertEqual(result["failover"]["state"], "active")
+        self.assertEqual(bind.call_args.args[2:4], ("block:lead", "lead"))
+        self.assertEqual(bind.call_args.args[-1], "digest")
+        for task in result["review"]["tasks"].values():
+            self.assertIn(task, bind.call_args.args[-2])
+
+    def test_skip_modal_only_before_arming(self):
+        def spare(app):
+            label = "agy-standby-" + app
+            view = snapshot(label)
+            view["windows"][0]["label"] = label
+            return view
+        result = dict(session_id="session:test", added=[], reused={})
+        self.rex.side_effect = [snapshot(), {"block_ids": ["block:agy-standby-codex"]}, spare("codex"),
+                                snapshot(), {"block_ids": ["block:agy-standby-claude"]}, spare("claude")]
+        with patch.dict(team.failover, helpers={"wait": lambda *a, **kw: ("observed", {})}), \
+                patch.object(team.time, "sleep"):
+            launch = Mock(return_value=dict(state="active"))
+            with patch.dict(team.failover, standby=Mock(side_effect=[ValueError("menu"), None]), launch=launch):
+                watch = team.bind_watch(result, ["codex", "claude"], "block:lead", "lead", "brief", "digest")
+        self.assertEqual(watch["skipped"], ["block:agy-standby-codex"])
+        launch.assert_called_once()
+        self.assertEqual(launch.call_args.args[2], "block:agy-standby-claude")
