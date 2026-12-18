@@ -46,6 +46,14 @@ npx skills add tinytub/rex-collab -g -a codex claude-code antigravity-cli -y
 
 Desktop 在 Rex 外没有可接收回信的终端。执行者把带任务号的结果留在原窗格，Desktop 在本轮主动读回。对话结束后不会持续监听。Rex 内的主控有可核实的 Block ID，空闲时可以直接接收回报。
 
+## 组队模式
+
+默认 `auto`，点名 CLI、已有会话或需要可见终端的任务走 Rex。适合独立完成的任务可交给宿主提供且已获授权的原生 Subagent。说“只用 Rex”切到 `rex-only`，说“混合组队”切到 `hybrid`，两边都要有执行者。
+
+> 混合组队，让 Rex 里的 AGY 查 limit 校验，原生 Subagent 查响应结构。你按接口契约统一验收。
+
+主控用[一份清单](references/roster.md)核对写入范围、分工和回执。原生成员由宿主启动，不占 Rex 窗格。AGY 接管只覆盖符合条件的 Rex 任务。
+
 ## 什么时候分屏，什么时候开标签页
 
 | Rex 对象 | 适用场景 |

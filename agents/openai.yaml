@@ -1,3 +1,3 @@
 interface:
   display_name: "Rex 协作"
-  short_description: "在 Rex 中按任务一键组队，由当前对话协调、派发和核验结果"
+  short_description: "统一协调原生 Subagent 和 Rex Agent 的组队、分工与验收"

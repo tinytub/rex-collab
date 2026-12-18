@@ -306,3 +306,16 @@ class RexTeamTests(unittest.TestCase):
         self.assertEqual(watch["skipped"], ["block:agy-standby-codex"])
         launch.assert_called_once()
         self.assertEqual(launch.call_args.args[2], "block:agy-standby-claude")
+
+    def test_cold_rolling_start_rechecks_only_new_agy_and_stops_at_prompt(self):
+        source = "block:api"
+        inspect = ("attention", {source: {"state": "inspect"}})
+        blocked = ("attention", {source: {"state": "blocked"}})
+        for added, calls in (([source], 3), ([], 1)):
+            wait = Mock(side_effect=[inspect, inspect, blocked])
+            result = dict(session_id="session:test", added=added)
+            with patch.dict(team.failover, helpers={"wait": wait}), patch.object(team.time, "sleep"):
+                watch = team.bind_watch(result, ["codex"], source, "worker", "brief", None)
+            self.assertEqual(watch["state"], "inspect")
+            self.assertEqual(wait.call_count, calls)
+            self.rex.assert_not_called()

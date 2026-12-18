@@ -1,11 +1,17 @@
 ---
 name: rex-collab
-description: Coordinate Rex agents. For authorized team reviews, start or reuse reviewers and dispatch before reading project files or running tests. 通过 Rex 协调 Codex Desktop、Codex CLI、Antigravity CLI (agy) 和 Claude Code (CC)。用于自然语言一键组队、在当前 Session 自动补齐 Pane 或 Window、跨 Session 收发、查看其他 Agent 进度、跨窗格提问与回报、任务交接、AGY 配额耗尽时被动故障转移（failover）、独立评审、讨论分歧和并行派发。普通终端操作用官方 rex。仅查看状态时不发送输入。
+description: Coordinate Rex agents and host-native subagents. For authorized team reviews, start or reuse reviewers and dispatch before reading project files or running tests. 通过 Rex 协调 Codex Desktop、Codex CLI、Antigravity CLI (agy) 和 Claude Code (CC)。用于原生 Subagent 与 Rex Agent 混合组队、自然语言一键组队、在当前 Session 自动补齐 Pane 或 Window、跨 Session 收发、查看其他 Agent 进度、跨窗格提问与回报、任务交接、AGY 配额耗尽时被动故障转移（failover）、独立评审、讨论分歧和并行派发。普通终端操作用官方 rex。仅查看状态时不发送输入。
 ---
 
 # Rex 跨 Agent 协作
 
 先按用户要求区分观察、联系、委派和验收。用户只要求查看时，仅读取指定范围内的信息。仅在用户授权联系或协作的范围内投递消息。“组个团队”“开一组 Agent”等请求已授权按需启动成员。只问能否组队、查看进度或请求方案时不创建。工具可用性不扩大授权。
+
+## 先决定组队方式
+
+- 默认 `auto`。已有 Rex 上下文、点名 CLI、跨模型或需要可见终端的任务走 Rex。其他独立任务可用宿主原生 Subagent，前提是宿主提供工具且本轮允许委派。用户指定的渠道、人数、职责优先。只用 Rex 或全部可见时用 `rex-only`，禁止额外启动原生成员。明确要求混合时用 `hybrid`，至少一个原生和一个 Rex 执行者，缺少任一能力就说明缺口，不静默降级。
+- 主控统一列出自己、两边执行者及单列的候补。按任务号记录通道、真实成员 ID、基线、范围、写入路径、验收条件和状态。混合组队按[清单协议](references/roster.md)用 [roster.py](scripts/roster.py) 先 plan 后 check。主控也纳入写入冲突检查，依赖任务分轮做。单一 Rex 任务沿用现有快速路径，不重复建队。
+- 原生任务用宿主委派和回执工具。只把 Rex 成员交给下方 Rex 脚本。已启动时发出的任务不要重复派发。分别核实回报来源，主控独立验证后统一汇报，任何成员缺证时不得宣布全队完成。原生任务不在 AGY 接管范围内。名称与布局约定仅适用于 Rex。
 
 ## AGY 只读任务默认按用户配置接管
 
@@ -17,7 +23,7 @@ description: Coordinate Rex agents. For authorized team reviews, start or reuse 
 
 ## AGY 在 Rex 内发起独立评审
 
-仅当用户已要求派发、当前 Session 只有 AGY、要在右侧新开 Claude Code 和 Codex、两人只读评审同一仓库相对明确 Git 基线的完整 diff、由主控验证、原窗格中英文简报时，优先用这一条路径。其他任务、只组队、已有成员、指定额外评审要求或自定义提示词走下文通用流程。
+仅当本轮执行者全部走 Rex、用户已要求派发、当前 Session 只有 AGY、要在右侧新开 Claude Code 和 Codex、两人只读评审同一仓库相对明确 Git 基线的完整 diff、由主控验证、原窗格中英文简报时，优先用这一条路径。其他任务、只组队、已有成员、指定额外评审要求或自定义提示词走下文通用流程。
 
 1. 遵守宿主计划模式，允许执行后直接开始。复用官方 rex 指南，按下文路径在同一次调用里定位 CLI、读取指南和核对 Git 目录及状态。无需预读 Python 脚本、业务文件或逐个探测窗格。
 2. **AGY 的每次 Rex 调用**都需要访问本机 Rex 服务。若沙箱限制本机连接且宿主允许申请，直接在该次 `run_command` 请求宿主审批（支持时用 `BypassSandbox=true`），同一轮已确认的限制不重复试错。仅限 Rex 命令和这两个 Rex 脚本。拒绝即停，不更改全局权限。源码检查与测试留在普通沙箱内。
@@ -81,7 +87,7 @@ rex capture -s "$target" -b "$target" --trim --unwrap | awk 'NF' | tail -12
 | 单仓开发、修复、补测试（team） | dev 窗口，Claude Code 实现，Codex 评审 | 实现交付后再评审，避免读到半成品 |
 | 多仓或多个独立交付物（project） | 按需建 design、implementation、verification 窗口。AGY 可做设计分析，每个独立写入范围一个执行者，另设独立验收 | 先对齐契约，按依赖并行，最后验收。省掉当前主控已承担的角色 |
 
-多仓只读评审仍选 review。简单任务按需缩到一个执行者。默认从已安装的 agy、claude、codex 中选，优先与主控不同的 CLI。缺少指定成员时报告，不私自替换。只有组队意图而无任务时用 team 待命，不凭空发任务。
+多仓只读评审仍选 review。简单任务按需缩到一个执行者。Rex 成员默认从已安装的 agy、claude、codex 中选，优先与主控不同的 CLI。缺少指定成员时报告，不私自替换。只有组队意图而无任务时用 team 待命，不凭空发任务。
 
 ### 先组队，再开展各自业务
 

@@ -46,6 +46,14 @@ Use `$rex-collab` in Codex, `/rex-collab` in clients that expose slash commands,
 
 Outside Rex, Desktop has no terminal address for replies. Workers leave task IDs and results in their own panes. Desktop reads those panes during the current turn. There is no background listener after the turn ends. Inside Rex, an idle coordinator with a verified Block ID can receive replies directly.
 
+## Team modes
+
+The caller coordinates one roster across host-native subagents and Rex panes. **auto** keeps requested CLIs and existing sessions in Rex. Independent tasks may use native delegation where available and authorized. **rex-only** keeps every worker in Rex. **hybrid** requires both kinds of worker.
+
+> Use a hybrid team. Ask AGY in Rex to check limit validation and a native subagent to check response shape. Verify both against the contract.
+
+The coordinator checks write ownership before dispatch and matches each receipt to its worker and ticket before independent verification. The [roster helper](scripts/roster.py) checks those records offline. Only the host can start a native worker. AGY failover covers eligible Rex tasks only.
+
 ## Layout
 
 | Object | When to use it |

@@ -232,10 +232,15 @@ def bind_watch(result, apps, source, role, brief, digest):
     if not digest:
         expected = {source: ("antigravity", os.getcwd())}
         state, blocks = wait(sid, {source: None}, 20, expected=expected)
-        if source in result["added"] and blocks[source]["state"] == "inspect":
-            # A cold CLI may still be replacing its shell during the first observation.
+        # A new AGY can report several transient states before replacing its shell.
+        # Reobserve this block only. Never repeat creation or submission.
+        settle_until = time.monotonic() + 5
+        while source in result["added"] and blocks[source]["state"] == "inspect":
+            remaining = settle_until - time.monotonic()
+            if remaining <= 1:
+                break
             time.sleep(1)
-            state, _ = wait(sid, {source: None}, 5, expected=expected)
+            state, blocks = wait(sid, {source: None}, remaining - 1, expected=expected)
         if state != "observed":
             return dict(state="inspect", reason="Check AGY readiness")
     skipped = []
