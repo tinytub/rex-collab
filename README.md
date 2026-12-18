@@ -6,7 +6,7 @@ Coordinate Antigravity CLI (AGY), Claude Code and Codex CLI in [Rex](https://www
 
 ![AGY adds Claude Code and Codex CLI in two panes, then verifies their independent findings.](assets/review-en.gif)
 
-*30-second simulation with a fictional API and sample findings.*
+*A real Rex session in a demo repository, edited to 30 seconds for clarity and privacy. Claude Code and Codex CLI independently found the same two regressions. AGY reproduced both by running the tests.*
 
 Suppose AGY is the only terminal open in Rex. Try this in that conversation.
 

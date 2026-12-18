@@ -6,7 +6,7 @@
 
 ![AGY 在右侧补齐 Claude Code 和 Codex CLI，分别只读评审，再由 AGY 核对两份结果。](assets/review-zh.gif)
 
-*30 秒模拟演示，项目和评审结果均为虚构示例。*
+*这段 Rex 实录来自一个演示仓库，已脱敏并剪辑为 30 秒。Claude Code 和 Codex CLI 独立发现了相同的两处回归，AGY 复跑测试后确认了这两个问题。*
 
 假设你在 Rex 里只开了一个 AGY，正在看一个准备合并到 `main` 的分支。直接告诉它：
 
