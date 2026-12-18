@@ -1,0 +1,137 @@
+import os
+from importlib.util import module_from_spec, spec_from_file_location
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+
+SCRIPT = Path(__file__).resolve().parents[1] / "scripts/create-team.py"
+spec = spec_from_file_location("create_team", SCRIPT)
+team = module_from_spec(spec)
+spec.loader.exec_module(team)
+member = ["--member", "dev", "api", "claude", "."]
+identity = {"endpoint": "unix:///test", "block_id": "block:lead"}
+
+
+def snapshot(*roles):
+    blocks = [{"label": role, "block_id": "block:" + role} for role in roles]
+    return {
+        "session_id": "session:test", "label": "backup",
+        "windows": [{"label": "dev", "layers": [{"kind": "tiled", "blocks": blocks}]}],
+    }
+
+
+class RexTeamTests(unittest.TestCase):
+    def setUp(self):
+        self.rex = self.enterContext(patch.object(team, "rex"))
+        self.enterContext(patch("shutil.which", side_effect=lambda name: "/bin/" + name))
+
+    def invoke(self, *args):
+        with patch("sys.argv", ["create-team.py", *args]):
+            return team.main()
+
+    def test_preview_is_offline_and_each_creation_has_its_own_key(self):
+        args = ["backup", "--preview", *member, "--member", "dev", "task", "agy", "..",
+                "--member", "verify", "review", "codex", "."]
+        spec = self.invoke(*args)
+        self.assertNotEqual(spec["idempotency_key"], self.invoke(*args)["idempotency_key"])
+        self.rex.assert_not_called()
+        dev, verify = spec["initial_windows"]
+        split = dev["layout"]["split"]
+        self.assertEqual(split["before"]["block"]["label"], "api")
+        self.assertEqual(split["after"]["block"]["options"]["cwd"], str(Path.cwd().parent))
+        self.assertEqual(verify["layout"]["block"]["options"]["command"], ["/bin/codex"])
+
+    def test_duplicate_session_never_creates_or_sends(self):
+        self.rex.side_effect = [identity, {"sessions": [snapshot()]}]
+        with self.assertRaisesRegex(ValueError, "Session exists"):
+            self.invoke("backup", *member)
+        self.assertEqual(self.rex.call_count, 2)
+
+    def test_empty_list_and_stale_creation_response(self):
+        self.rex.side_effect = [
+            identity, {"sessions": None},
+            {"session_id": "session:test", "initial_windows": [{"block_ids": ["block:old"]}]},
+            snapshot("api"),
+        ]
+        with self.assertRaisesRegex(ValueError, "Team changed"):
+            self.invoke("backup", *member)
+
+    def test_remote_endpoint_and_stale_caller_are_rejected(self):
+        self.rex.return_value = {"endpoint": "https://remote"}
+        with self.assertRaisesRegex(ValueError, "local Rex"):
+            self.invoke("backup", *member)
+        self.rex.return_value = identity
+        with patch.dict(os.environ, REX_BLOCK="block:other"), self.assertRaisesRegex(ValueError, "verify"):
+            self.invoke("--session", "current", *member)
+
+    def test_current_pane_and_new_window_preserve_focus_then_reuse(self):
+        initial = snapshot("lead")
+        final = snapshot("lead", "api")
+        extra = snapshot("review")["windows"][0]
+        extra["label"] = "verify"
+        final["windows"].append(extra)
+        self.rex.side_effect = [
+            identity, initial, {"block_ids": ["block:api"]}, {"block_ids": ["block:review"]}, final,
+            identity, final,
+            {"foreground": {"name": "claude", "cwd": str(Path.cwd())}},
+            {"foreground": {"name": "codex", "cwd": str(Path.cwd())}}, final,
+        ]
+        args = ["--session", "current", "--member", "@here", "api", "claude", ".",
+                "--member", "verify", "review", "codex", "."]
+        with patch.dict(os.environ, REX_BLOCK="block:lead"):
+            first = self.invoke(*args)
+            second = self.invoke(*args)
+        writes = [c for c in self.rex.call_args_list if c.args[0] == "api"]
+        self.assertEqual([c.args[4] for c in writes], ["session.new_split", "session.new_window"])
+        self.assertFalse(any(c.kwargs["payload"]["focus"] for c in writes))
+        self.assertEqual(writes[0].kwargs["payload"]["anchor_id"], "block:lead")
+        self.assertEqual(writes[1].kwargs["payload"]["window_label"], "verify")
+        self.assertEqual(first["blocks"], second["reused"])
+        self.assertEqual(second["added"], [])
+
+    def test_role_conflict_stops_before_mutations(self):
+        self.rex.side_effect = [
+            identity, snapshot("api"), {"foreground": {"cwd": "/wrong"}},
+        ]
+        with self.assertRaisesRegex(ValueError, "wrong directory"):
+            self.invoke("--session", "session:test", "--member", "first", "other", "agy", ".", *member)
+
+    def test_wrong_cli_with_matching_role_and_directory_is_rejected(self):
+        self.rex.side_effect = [
+            identity, snapshot("api"),
+            {"foreground": {"cwd": str(Path.cwd()), "pid": 5, "name": "zsh"}},
+            {"records": [{"app": "claude-code", "owner": {"pid": 3}}]},
+        ]
+        with self.assertRaisesRegex(ValueError, "Expected claude-code"):
+            self.invoke("--session", "session:test", *member)
+
+    def test_two_partners_stack_beside_the_caller(self):
+        groups = team.member_groups([("@here", "api", "claude", "."), ("@here", "task", "agy", ".")])
+        self.rex.return_value = {"block_ids": ["block:api", "block:task"]}
+        team.extend(snapshot("lead"), "block:lead", groups)
+        self.rex.assert_called_once()
+        split = self.rex.call_args.kwargs["payload"]
+        self.assertEqual(split["direction"], "horizontal")
+        self.assertEqual(split["layout"]["split"]["direction"], "vertical")
+
+    def test_duplicate_roles_across_windows_fail_offline(self):
+        with self.assertRaisesRegex(ValueError, "Duplicate role"):
+            self.invoke("demo", *member, "--member", "verify", "api", "codex", ".")
+        self.rex.assert_not_called()
+
+    def test_session_id_alone_cannot_select_here(self):
+        self.rex.side_effect = [identity, snapshot("lead")]
+        with self.assertRaisesRegex(ValueError, "verified caller"):
+            self.invoke("--session", "session:test", "--member", "@here", "api", "agy", ".")
+        self.assertEqual(self.rex.call_count, 2)
+
+    def test_explicit_block_extends_its_own_session(self):
+        self.rex.side_effect = [
+            identity, snapshot("other"), {"block_ids": ["block:api"]}, snapshot("other", "api")
+        ]
+        result = self.invoke("--session", "block:other", "--member", "@here", "api", "agy", ".")
+        self.assertEqual(result["blocks"], {"api": "block:api"})
+        write = self.rex.call_args_list[2]
+        self.assertEqual(write.args[2:5], ("-s", "session:test", "session.new_split"))
+        self.assertEqual(write.kwargs["payload"]["anchor_id"], "block:other")

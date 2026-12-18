@@ -1,0 +1,106 @@
+# rex-collab
+
+English · [简体中文](README.zh-CN.md)
+
+Coordinate Antigravity CLI (AGY), Claude Code and Codex CLI in [Rex](https://www.superlogical.com/rex/docs/automate/agent-skill) from your current conversation, including Codex Desktop. **The caller stays in charge.** Reuse agents already working on the project and start only the ones you need.
+
+Suppose AGY is the only terminal open in Rex. Try this in that conversation.
+
+> Use rex-collab to put Claude Code and Codex CLI to my right. Have each independently review this branch against main, read-only. Keep their findings separate until both finish. Check disagreements and report issues by severity with file and line references.
+
+With enough room, the original terminal stays on the left.
+
+```text
+┌────────────────────┬────────────────────┐
+│                    │ Claude Code        │
+│ AGY                │ reviewer-cc        │
+│ coordinator        ├────────────────────┤
+│                    │ Codex CLI          │
+│                    │ reviewer-codex     │
+└────────────────────┴────────────────────┘
+```
+
+This unofficial skill uses the official `rex` skill for terminal operations. It adds team selection, task handoffs and result verification. No separate MCP server or message relay is required.
+
+## Install
+
+1. Start Rex. The coordinator needs `rex` and Python 3. The helper uses the standard library and connects to a local Rex Server over a Unix socket.
+2. Install and sign in to the CLIs you want to launch. Their executables (`agy`, `claude`, `codex`) must be on the coordinator’s PATH.
+3. Check `rex skill status`. If needed, follow the [official setup guide](https://www.superlogical.com/rex/docs/automate/agent-skill) and run `rex skill setup` to configure the official skill and hooks. If your client cannot see that skill, `rex __internal skill` prints the local guide.
+
+With Node.js and npx installed, run the following for your user account. Keep only the clients you use after `-a`. Skip this step if another tool already manages rex-collab.
+
+```sh
+npx skills add tinytub/rex-collab -g -a codex claude-code antigravity-cli -y
+```
+
+Open a fresh conversation and ask “Use rex-collab to list my Rex teams. Check status only, without sending anything.” If Rex is unavailable, check `command -v rex` and `rex --autostart=false ls` in the coordinator’s environment.
+
+## Try it
+
+Use `$rex-collab` in Codex, `/rex-collab` in clients that expose slash commands, or just ask for rex-collab by name.
+
+| Goal | Prompt |
+| --- | --- |
+| Assemble and wait | Use rex-collab to add Claude Code and Codex CLI to this session. Reuse existing members. Wait for instructions. |
+| Add a teammate | Use rex-collab to keep the current team and add a Codex CLI named tester in a new verify tab. Don't send a task yet. |
+| Ask across sessions | Use rex-collab to ask reviewer in the api-review session what happens when an older client omits this field. Ask for a read-only check and code references. |
+| Fix and review | Use rex-collab to have Claude Code fix the failing test we reproduced. Once finished, have Codex independently review the patch. Rerun the test yourself. Don't commit. |
+| Coordinate repositories | Use rex-collab to have AGY compare the API and SDK contracts. Report incompatibilities and wait for my approval before assigning changes. |
+
+**From Codex Desktop**, specify the real repository path, especially in a projectless chat. Replace the example path below.
+
+> $rex-collab Find a review team for ~/src/demo. Fill missing roles or create demo-review if needed. Ask AGY and Claude Code to independently review database migration risks on this branch against main. Read-only. Collect both results and distinguish what you verified.
+
+Outside Rex, Desktop has no terminal address for replies. Workers leave task IDs and results in their own panes. Desktop reads those panes during the current turn. There is no background listener after the turn ends. Inside Rex, an idle coordinator with a verified Block ID can receive replies directly.
+
+## Layout
+
+| Object | When to use it |
+| --- | --- |
+| Pane | Compare work side by side. A terminal pane corresponds to a Block, addressed by its ID. |
+| Window | Put a separate stage or a long log in its own tab within the same team. |
+| Session | Group related windows. Inside Rex, extend the current session by default. Ask for a new session for a separate team. |
+
+The coordinator aims for up to three panes per window and leaves existing panes in place. Ask for a split or a named tab to choose the layout yourself.
+
+## Optional helper
+
+[SKILL.md](SKILL.md) guides the coordinator through delegation and verification. [create-team.py](scripts/create-team.py) only creates or reuses members. **It sends no prompts.**
+
+From the repository root or installed skill directory, preview a new team offline. This checks the local executables and directories. The JSON should describe two panes in one dev window. No Rex connection or agent launch is required.
+
+```sh
+python3 scripts/create-team.py demo-team --preview \
+  --member dev implement claude "$PWD" \
+  --member dev review codex "$PWD"
+```
+
+To actually start members, run this from your project directory **inside a Rex terminal**. Each member takes a window, a session-wide unique role, a CLI and a working directory.
+
+```sh
+python3 "$HOME/.agents/skills/rex-collab/scripts/create-team.py" --session current \
+  --member @here implement claude "$PWD" \
+  --member verify tester codex "$PWD"
+```
+
+- `current` checks the caller’s identity. `@here` selects its window. A missing `verify` tab is created.
+- Outside Rex, substitute a verified full Block ID for `current`. With a full Session ID alone, name every window explicitly. `@here` needs a Block.
+- Check `added` and `reused`. If the role’s directory or CLI differs, inspect the existing member. Changes apply one window at a time. After partial failure, inspect the layout before retrying.
+
+## Boundaries
+
+- Submitted input does not prove completion. Check the task ID, actual reply and test evidence. Leave login, trust and permission prompts to the user.
+- Panes can share a working tree. Separate overlapping edits with Git worktrees or serialize them. Read-only prompts do not enforce filesystem isolation.
+- Send only necessary context to verified recipients. Keep credentials out of prompts. Each CLI may consume its own quota.
+- Tested on macOS with Rex 1.0.2-preview.3. For other versions, check local help and the [Rex CLI reference](https://www.superlogical.com/rex/docs/automate/cli).
+
+## Tests and license
+
+Run the tests from the repository root with Python 3.11+. They mock Rex and require no live agents.
+
+```sh
+python3 -m unittest discover -s tests
+```
+
+[MIT](LICENSE). Rex and agent clients are installed separately.

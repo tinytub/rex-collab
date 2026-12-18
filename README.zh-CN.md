@@ -1,0 +1,106 @@
+# rex-collab
+
+[English](README.md) · 简体中文
+
+让当前对话在 [Rex](https://www.superlogical.com/rex/docs/automate/agent-skill) 里组队，协调 Antigravity CLI（AGY）、Claude Code（CC）和 Codex CLI。你也可以从 Codex Desktop 发起协作。**谁发起，谁主控。已有成员优先复用，缺谁补谁。**
+
+假设你在 Rex 里只开了一个 AGY，正在看一个准备合并到 `main` 的分支。直接告诉它：
+
+> 用 rex-collab，在当前窗口右边补一个 Claude Code 和一个 Codex CLI。让它们各自只读评审当前分支相对 main 的改动，互相不看结论。你核对分歧，按严重程度列出问题和对应的文件行号。
+
+窗口空间足够时，预期布局如下。AGY 留在原处，两个评审者分别在自己的终端里工作。
+
+```text
+┌────────────────────┬────────────────────┐
+│                    │ Claude Code        │
+│ AGY                │ reviewer-cc        │
+│ coordinator        ├────────────────────┤
+│                    │ Codex CLI          │
+│                    │ reviewer-codex     │
+└────────────────────┴────────────────────┘
+```
+
+`rex-collab` 是非官方 Skill。它复用官方 `rex` 的终端操作，在此基础上约定分工、回报和验收。普通终端操作继续用 `rex`。无需额外的 MCP 服务或消息中转进程。
+
+## 安装
+
+1. 启动 Rex，确保主控能运行 `rex` 和 Python 3。组队脚本只用 Python 标准库，通过本机 Unix socket 连接 Rex Server，不支持在远端服务器上启动成员。
+2. 在本机安装并登录要用的 CLI。启动成员时，主控需要能在 PATH 中找到对应的 `agy`、`claude` 或 `codex`。
+3. 用 `rex skill status` 检查官方 Skill。尚未配置时，按 [Rex 官方指南](https://www.superlogical.com/rex/docs/automate/agent-skill) 运行 `rex skill setup`，核对要安装的 Skill 和 hooks。客户端未列出官方 Skill 时，可用 `rex __internal skill` 读取本机指南。
+
+用 Node.js 自带的 npx 安装到当前用户。只使用部分客户端时，保留相应的 `-a` 参数值。先检查同名安装，已由其他工具管理时跳过此步。
+
+```sh
+npx skills add tinytub/rex-collab -g -a codex claude-code antigravity-cli -y
+```
+
+新开对话，先试一句“用 rex-collab 看看 Rex 里有哪些团队，只看状态，不发消息”。若找不到 Rex，先在主控的运行环境里检查 `command -v rex` 和 `rex --autostart=false ls`。
+
+## 常用说法
+
+在 Codex Desktop 或 CLI 里可以用 `$rex-collab`，在提供斜杠命令的客户端里可以用 `/rex-collab`。也可以直接说“用 rex-collab”，再描述任务。
+
+| 场景 | 可以直接说 |
+| --- | --- |
+| 只组队 | 用 rex-collab 在当前 Session 补齐 Claude Code 和 Codex CLI，已有的复用。只组队，先待命。 |
+| 增量补员 | 用 rex-collab 保留现有成员，新开一个 verify 标签页，补一个叫 tester 的 Codex CLI，先别派任务。 |
+| 跨 Session 联系 | 用 rex-collab 问 api-review 会话的 reviewer，旧客户端省略这个字段会怎样？让它只读核对，带上代码位置回复我。 |
+| 单仓修复 | 用 rex-collab 让 CC 修复刚才复现的失败用例，改完再让 Codex 独立评审。你复跑测试，不提交。 |
+| 多仓协作 | 用 rex-collab 先让 AGY 核对 API 和 SDK 的契约。列出不兼容项，等我确认后再分仓实现。 |
+
+**从 Codex Desktop 发起**时，给出实际仓库目录，尤其是没有打开项目的对话。把下面的目录换成本机路径。
+
+> $rex-collab 在 ~/src/demo 里找现有评审团队，缺人就补，没有就新建 demo-review。让 AGY 和 CC 独立检查当前分支相对 main 的数据库迁移风险。只读，把两份结果收回来，标出你复核过的结论。
+
+Desktop 在 Rex 外没有可接收回信的终端。执行者把带任务号的结果留在原窗格，Desktop 在本轮主动读回。对话结束后不会持续监听。Rex 内的主控有可核实的 Block ID，空闲时可以直接接收回报。
+
+## 什么时候分屏，什么时候开标签页
+
+| Rex 对象 | 适用场景 |
+| --- | --- |
+| Pane（分屏） | 同阶段并排看结果。终端 Pane 对应一个 Block，消息按 Block ID 定位。 |
+| Window（标签页） | 同一团队切换开发、验证或长日志。已有窗口拥挤时，新成员也可以放到独立标签页。 |
+| Session（会话） | 管理一组相关窗口。在 Rex 内默认补齐当前会话，要独立团队时明确说“新建 Session”。 |
+
+默认每页最多安排三个 Pane，这是布局建议。已有窗格不会自动重排。明确说“在当前窗口右侧分屏”或“新开 verify 标签页”即可指定布局。
+
+## 可选：单独验证组队脚本
+
+日常使用只需提示词。`SKILL.md` 指导主控选择成员、派发和验收，`scripts/create-team.py` 只负责创建或复用成员，**不会发送任务**。
+
+在仓库根目录或安装后的 Skill 目录离线预览新团队。示例用当前目录作为演示工作目录，要求能找到 `claude` 和 `codex`。输出 JSON 中应有一个 `dev` 窗口和两个分屏。预览不会连接 Rex 或启动 CLI。
+
+```sh
+python3 scripts/create-team.py demo-team --preview \
+  --member dev implement claude "$PWD" \
+  --member dev review codex "$PWD"
+```
+
+要实际补员，在 **Rex 内的项目终端**运行下面的命令。每个 `--member` 依次指定窗口、会话内唯一的角色名、CLI 和工作目录。
+
+```sh
+python3 "$HOME/.agents/skills/rex-collab/scripts/create-team.py" --session current \
+  --member @here implement claude "$PWD" \
+  --member verify tester codex "$PWD"
+```
+
+- `current` 会核对当前 Block 的身份。`@here` 指向它所在的窗口，`verify` 不存在时会新建标签页。
+- 从外部补员时，把 `current` 换成已核实的完整 Block ID。仅提供完整 Session ID 时，所有窗口都要写名字，不能用 `@here`。
+- 查看返回的 `added` 和 `reused`。同名角色的 CLI 或目录不匹配时先检查原成员。多个窗口逐个生效，中途失败先读回布局，再补缺项。
+
+## 使用边界
+
+- 发送成功只说明输入已提交。主控要核对任务号、执行者的实际回复和测试证据。遇到登录、信任或权限提示，由用户处理。
+- 多个终端可能共用同一份工作区。并行写入前划分文件范围，有重叠时串行执行或使用独立 Git worktree。只读要求是给 Agent 的指令，不提供文件系统隔离。
+- 仅向已核实的目标发送必要上下文，避免传递凭据。启动和使用多个 CLI 可能消耗各自的额度。
+- 已验证的环境为 macOS 与 Rex 1.0.2-preview.3。其他版本的命令和参数以本机帮助及 [Rex CLI 文档](https://www.superlogical.com/rex/docs/automate/cli) 为准。
+
+## 测试与许可
+
+在仓库根目录运行单元测试。测试使用 Python 3.11+ 的标准库，模拟 Rex 响应，不启动 Agent。
+
+```sh
+python3 -m unittest discover -s tests
+```
+
+本项目采用 [MIT 许可证](LICENSE)。Rex 和各客户端需单独安装。
