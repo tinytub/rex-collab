@@ -1,9 +1,10 @@
-"""Create a Rex team or add missing roles without dispatching prompts."""
+"""Set up Rex members, or explicitly start a pair of independent Git reviews."""
 
 import argparse
 import json
 import os
 from pathlib import Path
+import re
 import runpy
 import shutil
 import subprocess
@@ -55,6 +56,36 @@ def member_groups(members):
 def validate_label(label):
     if not label.strip() or len(label.encode()) > 128 or not label.isprintable():
         raise ValueError(f"Invalid label: {label!r}")
+
+
+def prepare_review(view, anchor, groups, base, language):
+    """Attach fixed startup arguments only to new CLIs beside a lone AGY."""
+    if set(block_ids(view)) != {anchor}:
+        raise ValueError("Review requires a solo session. Inspect existing members before reuse.")
+    proc = rex("block", "call", "-s", view["session_id"], "-b", anchor, "process")["foreground"]
+    if not proc or proc.get("name") != "agy" or proc.get("cwd") != os.getcwd():
+        raise ValueError("Expected AGY in the current project directory")
+    commit = subprocess.check_output(
+        ["git", "rev-parse", "--verify", "--end-of-options", base + "^{commit}"], text=True
+    ).strip()
+    if not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", commit):
+        raise ValueError("Expected one Git commit")
+
+    # Rex can retain argv. Never interpolate user text, ref names or session labels.
+    tasks = {}
+    for node in groups["@here"]:
+        block = node["block"]
+        task = "R" + uuid4().hex[:8]
+        tasks[block["label"]] = task
+        block["options"]["command"].append(
+            f"[{task}] You are a reviewer. Preserve this session name and layout. "
+            f"Independently review git diff {commit} -- in this repository, read-only. "
+            "Do not write, run tests, approve prompts, delegate, contact others or use Rex. "
+            "The coordinator runs tests. Report only in this pane in two lines, "
+            f"in {language}, without names or local paths. Start with [{task} DONE] and verdict, "
+            f"then evidence. If blocked start with [{task} BLOCKED] and reason."
+        )
+    return {"base": commit, "tasks": tasks}
 
 
 def team_spec(name, groups):
@@ -198,12 +229,22 @@ def main():
     target = parser.add_mutually_exclusive_group(required=True)
     target.add_argument("name", nargs="?", help="new session name")
     target.add_argument("--session", help="current, full block ID or full session ID")
-    parser.add_argument("--member", nargs=4, action="append", required=True,
-                        metavar=("WINDOW", "ROLE", "AGENT", "DIR"))
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--member", nargs=4, action="append",
+                      metavar=("WINDOW", "ROLE", "AGENT", "DIR"))
+    mode.add_argument("--review-base", metavar="REF",
+                      help="start new Claude Code and Codex reviewers from a solo AGY pane")
+    parser.add_argument("--review-language", choices=["en", "zh"])
     parser.add_argument("--preview", action="store_true", help="preview a new team offline")
     parser.add_argument("--wait-ready", type=int, metavar="SECONDS",
                         help="wait up to SECONDS for members to be ready for input")
     args = parser.parse_args()
+    if args.review_base is not None:
+        if not args.review_base.strip() or args.session != "current" or args.preview or args.wait_ready is not None:
+            parser.error("--review-base requires a ref and --session current without --preview or --wait-ready")
+        args.member = [("@here", agent + "-reviewer", agent, ".") for agent in ("claude", "codex")]
+    elif args.review_language:
+        parser.error("--review-language requires --review-base")
     if args.wait_ready is not None and args.wait_ready <= 0:
         parser.error("--wait-ready requires a positive number of seconds")
     start = time.monotonic()
@@ -226,6 +267,9 @@ def main():
         before = inspect(target)
         sid = before["session_id"]
         name = before["label"]
+        if args.review_base:
+            language = "Chinese" if args.review_language == "zh" else "English"
+            review = prepare_review(before, target, groups, args.review_base, language)
         reused, added = extend(before, target, groups, preflight=bool(args.wait_ready))
     else:
         name = args.name
@@ -245,7 +289,7 @@ def main():
     chosen = {label: bid for bid, label in actual.items()}
     if (view["label"] != name or set(chosen) != expected or len(actual) != len(expected)
             or set(actual) != set(added) | set(reused.values())):
-        raise ValueError(f"Team changed in {sid}. Inspect before dispatch.")
+        raise ValueError(f"Team changed in {sid}. Inspect before taking further action.")
     result = {
         "session_id": sid,
         "session_label": view["label"],
@@ -254,6 +298,8 @@ def main():
         "reused": reused,
         "setup_ms": round((time.monotonic() - start) * 1000),
     }
+    if args.review_base:
+        result["review"] = review
     if args.wait_ready is not None:
         wait_start = time.monotonic()
         expected = {}
@@ -279,4 +325,4 @@ if __name__ == "__main__":
         if "ready" in output:
             sys.exit({"observed": 0, "attention": 1, "timeout": 124}[output["ready"]["status"]])
     except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as error:
-        sys.exit(f"Team setup failed: {error}")
+        sys.exit(f"Team setup failed: {error}. Inspect affected panes before retrying.")

@@ -58,7 +58,7 @@ Desktop 在 Rex 外没有可接收回信的终端。执行者把带任务号的�
 
 ## 可选：单独验证组队脚本
 
-日常使用只需提示词。`SKILL.md` 指导主控选择成员、派发和验收，`scripts/create-team.py` 只负责创建或复用成员，**不会发送任务**。
+日常使用只需提示词。`SKILL.md` 指导主控选择成员、派发和验收，`scripts/create-team.py` 的 `--member` 模式只创建或复用成员，**不会发送任务**。
 
 在仓库根目录或安装后的 Skill 目录离线预览新团队。示例用当前目录作为演示工作目录，要求能找到 `claude` 和 `codex`。输出 JSON 中应有一个 `dev` 窗口和两个分屏。预览不会连接 Rex 或启动 CLI。
 
@@ -82,9 +82,17 @@ python3 "$HOME/.agents/skills/rex-collab/scripts/create-team.py" --session curre
 
 ## 缩短独立评审的等待时间
 
+当前 Rex 会话只有 AGY 时，可以直接说「在右侧启动 CC 和 Codex，分别只读评审相对 main 的完整 diff，在各自窗格用中文简报，你并行跑测试」。主控可在项目目录执行下面的命令。
+
+```sh
+python3 "$skill_dir/scripts/create-team.py" --session current --review-base main --review-language zh
+```
+
+**执行后立即开始评审。** 一次分屏请求同时启动两个交互式 CLI，任务号各自独立，基线固定到同一个提交。Rex 可能保留命令参数，启动提示词固定，不包含用户原文。按角色匹配 `review.tasks` 和 `blocks`，核对目录和报告，跳过 `--ready` 和 `send`。启动异常先检查窗格，避免重复派发。已有成员或自定义任务使用 `--member`。
+
 明确基线和验证命令后，主控把相同材料分别交给两人，先就绪的成员先开始。对只读任务，主控利用评审时间独立验证。涉及写入时，仍等实现完成后再验收。
 
-独立评审时可在组队命令末尾加 `--wait-ready 15`。补员前若发现同目录已有其他窗格运行所需 CLI，脚本会停下来供你核实。建队后最多再等 15 秒，按 `session_label` 核对会话名，用 Block ID 查 `ready.blocks`。即使等待超时也保留已创建的成员 ID。`setup_ms` 和 `ready.wait_ms` 分别记录组队和等待用时。
+使用 `--member` 时可在组队命令末尾加 `--wait-ready 15`。补员前若发现同目录已有其他窗格运行所需 CLI，脚本会停下来供你核实。建队后最多再等 15 秒，按 `session_label` 核对会话名，用 Block ID 查 `ready.blocks`。即使等待超时也保留已创建的成员 ID。`setup_ms` 和 `ready.wait_ms` 分别记录组队和等待用时。
 
 用 [wait-team.py](scripts/wait-team.py) 跟进未就绪成员或收集报告。已有任务号的成员跳过第一条命令。
 
@@ -113,3 +121,11 @@ python3 -m unittest discover -s tests
 ```
 
 本项目采用 [MIT 许可证](LICENSE)。Rex 和各客户端需单独安装。
+
+## AGY 配额耗尽时被动接管
+
+> 用 rex-collab 做只读评审，AGY 主控，预留一个空闲 Codex 窗格。AGY 额度耗尽时，允许 Codex 接手一次核验和汇总。不要查询配额。
+
+明确授权后，主控在派发前启动[独立监控](scripts/failover.py)，把一轮带任务号的 AGY 请求绑定到同一 Rex 会话、同一项目的空闲 Codex CLI 或 Claude Code。角色 `lead` 接手主控核查和汇总，`worker` 仅接手执行者的任务。候补不能同时承担其他工作。
+
+默认只观察 Rex 的状态和当前错误。可选的 AGY Stop Hook 不会自动安装。仅在原轮次停止、出现明确配额错误并通过身份和输入框检查时，才投递一次预先授权的摘要。普通限流、权限提示和超时不接管。缺少状态、错误格式不受支持或回执不完整时须人工核实。接管只读任务，不自动恢复写入。详见[接管流程](references/failover.md)。

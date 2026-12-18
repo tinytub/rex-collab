@@ -1,17 +1,39 @@
 ---
 name: rex-collab
-description: Coordinate Rex agents. For authorized team reviews, start or reuse reviewers and dispatch before reading project files or running tests. 通过 Rex 协调 Codex Desktop、Codex CLI、Antigravity CLI (agy) 和 Claude Code (CC)。用于自然语言一键组队、在当前 Session 自动补齐 Pane 或 Window、跨 Session 收发、查看其他 Agent 进度、跨窗格提问与回报、任务交接、独立评审、讨论分歧和并行派发。普通终端操作用官方 rex。仅查看状态时不发送输入。
+description: Coordinate Rex agents. For authorized team reviews, start or reuse reviewers and dispatch before reading project files or running tests. 通过 Rex 协调 Codex Desktop、Codex CLI、Antigravity CLI (agy) 和 Claude Code (CC)。用于自然语言一键组队、在当前 Session 自动补齐 Pane 或 Window、跨 Session 收发、查看其他 Agent 进度、跨窗格提问与回报、任务交接、AGY 配额耗尽时被动故障转移（failover）、独立评审、讨论分歧和并行派发。普通终端操作用官方 rex。仅查看状态时不发送输入。
 ---
 
 # Rex 跨 Agent 协作
 
 先按用户要求区分观察、联系、委派和验收。用户只要求查看时，仅读取指定范围内的信息。仅在用户授权联系或协作的范围内投递消息。“组个团队”“开一组 Agent”等请求已授权按需启动成员。只问能否组队、查看进度或请求方案时不创建。工具可用性不扩大授权。
 
-## 明确任务的快速路径
+## 已授权的自动接管
+
+仅用户明确要求自动接管时，先按 [接管流程](references/failover.md) 为本轮 AGY 预留一名空闲的 Codex CLI 或 CC，准备最小交接摘要，独立启动 [failover.py](scripts/failover.py)。不要把候补同时当成评审者。接管任务使用普通组队流程，跳过下方双评审启动。没有授权不启动监控。禁止主动查询配额、刷新用量或读取账号凭据。
+
+- 主控用 `lead`，候补接手只读协调、复核和汇总。执行者用 `worker`，只接原任务，主控不变。明确授权的候补只接管一次。旧成员恢复后不自动拿回控制权。
+- 当前任务需以唯一 `[任务号] ` 开头。发送前确认监控已 `armed`。普通无编号的在途会话不能追认，未确认 `active` 之前不能宣称已绑定。超时、限流、登录、风控、草稿、未知错误均不切换。写入任务保持暂停，核实旧进程及后台任务停写后再由用户决定。
+- 只把 `reported` 当作候选回执，按新票号到候补原窗格核验。任何不确定状态都不重发。只读要求不构成文件系统隔离。
+
+## AGY 在 Rex 内发起独立评审
+
+仅当用户已要求派发、当前 Session 只有 AGY、要在右侧新开 Claude Code 和 Codex、两人只读评审同一仓库相对明确 Git 基线的完整 diff、由主控验证、原窗格中英文简报时，优先用这一条路径。其他任务、只组队、已有成员、指定额外评审要求或自定义提示词走下文通用流程。
+
+1. 遵守宿主计划模式，允许执行后直接开始。复用官方 rex 指南，按下文路径在同一次调用里定位 CLI、读取指南和核对 Git 目录及状态。无需预读 Python 脚本、业务文件或逐个探测窗格。
+2. **AGY 的每次 Rex 调用**都需要访问本机 Rex 服务。若沙箱限制本机连接且宿主允许申请，直接在该次 `run_command` 请求宿主审批（支持时用 `BypassSandbox=true`），同一轮已确认的限制不重复试错。仅限 Rex 命令和这两个 Rex 脚本。拒绝即停，不更改全局权限。源码检查与测试留在普通沙箱内。
+3. **一次启动和派发**。在 AGY 所在仓库目录运行下列推荐命令，替换基线和语言。只接受固定的静态评审任务。脚本核验当前 AGY、目录和单窗格，解析基线提交，用一次分屏请求给两个新 CLI 各传一个启动参数，不向已有输入框投递。Rex 可能保留启动参数，启动提示词不含用户原文、路径或凭据。
+
+```sh
+python3 "$skill_dir/scripts/create-team.py" --session current --review-base main --review-language en
+```
+
+4. **已随启动派发，禁止再发**。按角色对应 `blocks` 和 `review.tasks`，核对 `session_label` 和 `review.base`。立即并行做主控验证。将下文一次 `wait-team.py --report` 和两个目标的进程核验、原窗格读回合在一次 Rex 调用中。只采信目标目录、应用、任务号与正文一致的报告。跳过 `--ready` 和 `send`。登录、信任和授权交用户。若中途出错先核实现场，成员已创建时不重跑、不补发。
+
+## 其他明确任务的快速路径
 
 已有明确的范围、成员和分工，或可由下表唯一确定时，直接执行以下顺序。只读评审也适用。遵守宿主的计划模式和审批。身份、授权、范围或写入依赖不明确时，先解决对应问题。
 
-1. **先启动**。加载官方指南，核对仓库、分支、工作区状态和目标会话。Rex 内明确的独立评审优先用下文的 `create-team.py --session current … --wait-ready 15`。脚本已检查当前 Block、已有角色和潜在重复成员。身份和布局已明确时无需另跑 whoami、ls 和 inspect。冲突、外部候选或布局不明时按下文检查。派发前不读业务源码、不跑测试、不逐条查帮助。遵守宿主的沙箱与审批，拒绝后不换路径重试。
+1. **先启动**。加载官方指南，核对仓库、分支、工作区状态和目标会话。常规组队用下文的 `--member … --wait-ready 15`。脚本已检查当前 Block、已有角色和潜在重复成员。身份和布局已明确时无需另跑 whoami、ls 和 inspect。冲突、外部候选或布局不明时按下文检查。派发前不读业务源码、不跑测试、不逐条查帮助。遵守宿主的沙箱与审批，拒绝后不换路径重试。
 2. **就绪一个，派发一个**。按 `ready.blocks` 分别处理。对 `check_input` 重新核对目标进程、目录和当前屏幕，确认是空输入框后各用一次 `send --submit`。只组队就停在就绪检查。仅对 `pending` 成员继续等待，禁止自动发送或代批。
 3. **并行验收**。独立只读任务派发后立即检查契约、diff 和测试，等待其他成员时先做互不影响的工作。原窗格回报用下文 `wait-team.py --report`，不安排固定长定时器。收齐后仅复核分歧和基线变化，证据未变不重复跑测试。涉及写操作时仍按依赖顺序执行。
 
@@ -19,7 +41,7 @@ description: Coordinate Rex agents. For authorized team reviews, start or reuse 
 
 发起组队的当前对话默认就是唯一主控，Desktop 在 Rex 外也一样。只有用户明确指定时才移交主控。收到派发的 Agent 是执行者，即使它再联系同伴也不成为主控。
 
-在共享团队中，以下约定优先于官方指南的自动命名建议。主控统一指定新 Session、Window 和 Block 的名称，保留已有名称，用户要求时才改名。执行者不得根据自己的子任务重命名、重排、关闭窗格或再组队。每次派发都写明“你是执行者，保留会话名称和布局，不改名、不转派”，并填入实际会话名。普通单人终端操作仍使用官方 rex。
+在共享团队中，以下约定优先于官方指南的自动命名建议。主控统一指定新 Session、Window 和 Block 的名称，保留已有名称，用户要求时才改名。执行者不得根据自己的子任务重命名、重排、关闭窗格或再组队。向已有窗格投递时写明“你是执行者，保留会话名称和布局，不改名、不转派”，并填入实际会话名。普通单人终端操作仍使用官方 rex。
 
 ## 复用官方 rex
 
@@ -73,7 +95,7 @@ rex capture -s "$target" -b "$target" --trim --unwrap | awk 'NF' | tail -12
 同一 shell 内按上文准备 PATH，`skill_dir` 是本次 SKILL.md 所在目录。使用 [scripts/create-team.py](scripts/create-team.py)，每个 `--member` 依次给出窗口、会话内唯一角色、CLI 和目录。同窗口自动分屏。按实际任务选择一种调用方式，样例互相独立。
 
 ```sh
-# Independent review beside the caller in Rex.
+# Setup or reuse only. No prompt is sent.
 python3 "$skill_dir/scripts/create-team.py" --session current \
   --member @here claude-reviewer claude "$repo" \
   --member @here codex-reviewer codex "$repo" \
@@ -94,7 +116,7 @@ python3 "$skill_dir/scripts/create-team.py" demo-api \
 ```
 
 - `--session current` 核对 whoami 和 REX_BLOCK。无法自动识别时，只有独立核实完整 Block ID 后才用 `--session "$block_id"` 代替。`@here` 表示该 Block 所在窗口，不能仅传 Session ID。命名窗口存在则补分屏，不存在则后台创建。仅新团队支持离线 `--preview`。
-- 查看输出中的 `session_id`、`blocks`、`added` 和 `reused`。脚本不发送任务。增量修改按窗口逐项生效，失败或超时先读回实际布局，只补缺项，不关闭已有成员。
+- 查看输出中的 `session_id`、`blocks`、`added` 和 `reused`。用 `--member` 只组队，不发送任务。增量修改按窗口逐项生效，失败或超时先读回实际布局，只补缺项，不关闭已有成员。
 - 可选 `--wait-ready N` 在创建或复用后额外等至多 N 秒，不能与 `--preview` 同用。补员前若有未匹配角色在同目录运行所需 CLI，先停止并人工核对。成功建队后即使等待受阻或超时，仍返回成员 ID 和 `ready`，无需重新建队。用 `session_label` 核对会话名，按 `blocks` 中的 ID 查 `ready.blocks`，沿用脚本生成的任务号。`setup_ms` 计组队时间，`ready.wait_ms` 只计等待时间。
 - 创建后核对会话名、角色、目录、前台进程和空输入框。等 CLI 就绪再发送，登录、信任和授权提示交用户。只要求搭建时报告并待命。派发时提供任务号、实际会话名、角色、范围、验收标准、允许联系的成员和回传方式。
 
@@ -129,7 +151,7 @@ python3 "$skill_dir/scripts/wait-team.py" --session "$sid" \
 
 > [R18] 请使用 rex-collab。你是执行者，保留会话 demo-api 名称和布局，不改名、不转派。回复地址为 <主控完整 Block ID>。核对指定字段缺省时的实际行为。回信时以该完整 ID 同时指定 -s 和 -b。完成、受阻或需确认时，带上 R18、你的完整 Block ID 和证据，按安全检查向该地址回报一次。无法安全回发时把结果留在本窗格。
 
-每次发送或回复前重新核对目标进程与当前屏幕，确认是预期 Agent 的空输入框且可接收。禁止投给自己、shell、编辑器、正在执行的 Agent、带草稿的输入框或授权界面。状态记录可能过期，缺失不代表空闲。无法确认时保留消息并说明原因。确认后用一次提交，避免拆开发送正文与回车。
+每次向已有输入框发送或回复前重新核对目标进程与当前屏幕，确认是预期 Agent 的空输入框且可接收。禁止投给自己、shell、编辑器、正在执行的 Agent、带草稿的输入框或授权界面。状态记录可能过期，缺失不代表空闲。无法确认时保留消息并说明原因。确认后用一次提交，避免拆开发送正文与回车。
 
 ```sh
 printf '%s' "$message" | rex send --submit -s "$target" -b "$target"

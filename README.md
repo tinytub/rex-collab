@@ -58,7 +58,7 @@ The coordinator aims for up to three panes per window and leaves existing panes 
 
 ## Optional helper
 
-[SKILL.md](SKILL.md) guides the coordinator through delegation and verification. [create-team.py](scripts/create-team.py) only creates or reuses members. **It sends no prompts.**
+[SKILL.md](SKILL.md) guides the coordinator through delegation and verification. With `--member`, [create-team.py](scripts/create-team.py) only creates or reuses members. **No task is dispatched in setup mode.**
 
 From the repository root or installed skill directory, preview a new team offline. This checks the local executables and directories. The JSON should describe two panes in one dev window. No Rex connection or agent launch is required.
 
@@ -82,9 +82,17 @@ python3 "$HOME/.agents/skills/rex-collab/scripts/create-team.py" --session curre
 
 ## Faster independent reviews
 
+When AGY is alone in its Rex session, ask it to “start Claude Code and Codex on the right for independent read-only reviews of the full diff against main, report in English in their own panes, and run the tests yourself.” For this specific request the coordinator can run the following from the project directory.
+
+```sh
+python3 "$skill_dir/scripts/create-team.py" --session current --review-base main --review-language en
+```
+
+**This starts work immediately.** One split launches both interactive CLIs with separate task IDs and the same resolved base commit. Rex may retain command arguments, so the prompts are fixed and exclude user text. Match `review.tasks` to `blocks` by role, verify the project and reports, and skip `--ready` and `send`. Check the panes before retrying a failed launch. Use `--member` for existing teammates or custom assignments.
+
 Give both reviewers the same baseline, contract and exact verification command. Each can start as soon as its pane is ready. The coordinator checks the evidence in parallel for read-only reviews. When a task edits files, wait for the changes before reviewing them.
 
-For independent reviews, add `--wait-ready 15` to the setup command. This checks for existing agents in the same directory before adding reviewers and waits up to 15 seconds after setup. If another pane could already serve a requested role, inspect it before continuing. Check `session_label` and look up each Block ID in `ready.blocks`. Even if the wait times out, keep the returned IDs. The fields `setup_ms` and `ready.wait_ms` measure setup and waiting separately.
+With `--member`, add `--wait-ready 15` to the setup command. This checks for existing agents in the same directory before adding reviewers and waits up to 15 seconds after setup. If another pane could already serve a requested role, inspect it before continuing. Check `session_label` and look up each Block ID in `ready.blocks`. Even if the wait times out, keep the returned IDs. The fields `setup_ms` and `ready.wait_ms` measure setup and waiting separately.
 
 Use [wait-team.py](scripts/wait-team.py) for pending members or reports. Skip the first command for members that already have a task ID.
 
@@ -113,3 +121,22 @@ python3 -m unittest discover -s tests
 ```
 
 [MIT](LICENSE). Rex and agent clients are installed separately.
+
+## Passive failover for an AGY turn
+
+> Use rex-collab for a read-only review. Assign AGY as lead and reserve a fresh Codex pane as standby. If AGY exhausts its quota, let Codex take over verification and the final decision once. Never query quota.
+
+Opt in before dispatch. A separate [watcher](scripts/failover.py) binds one tagged AGY turn to an idle Codex CLI or Claude Code pane in the same local Rex session and project. From the project directory, run it in a separate process that survives the original turn. Provide the approved, non-sensitive checkpoint on stdin.
+
+```sh
+python3 "$skill_dir/scripts/failover.py" watch --role lead --task R72 \
+  --session "$sid" --source "$agy_block" --standby "$standby_block" \
+  --timeout 600 <<'BRIEF'
+Review the working diff against main. No edits or completed work.
+Verify the documented contract and give a merge decision.
+BRIEF
+```
+
+After `armed`, start the AGY prompt with `[R72] `. Use fresh task IDs and full Rex IDs. Choose `worker` for an executor whose result goes back to the existing lead. Do not allocate the standby other work. Check `reported` against the ticket in the standby pane. Inspect failures, incomplete replies or timeouts manually. Never auto-retry an uncertain delivery.
+
+The watcher requires an explicit quota failure from a stopped turn. It uses local Rex status and visible errors, or an optional [AGY Stop hook](https://antigravity.google/docs/hooks/?tab=cli) invoking `python3 /absolute/path/to/scripts/failover.py stop-hook`. No hook is installed by default. Both processes must share a private state directory and the hook needs the source REX_BLOCK. Unsupported error formats or missing status can prevent takeover. Read-only instructions do not enforce isolation. Writes and external actions remain paused. See the [operating instructions in Chinese](references/failover.md).

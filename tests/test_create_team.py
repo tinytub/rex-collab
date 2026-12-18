@@ -178,3 +178,50 @@ class RexTeamTests(unittest.TestCase):
             with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
                 self.invoke("backup", *args, *member)
         self.rex.assert_not_called()
+
+    @patch.dict(os.environ, REX_BLOCK="block:lead")
+    @patch("subprocess.check_output", return_value="a" * 40 + "\n")
+    def test_review_starts_both_with_pinned_prompts_in_one_split(self, resolve):
+        roles = ("claude-reviewer", "codex-reviewer")
+        self.rex.side_effect = [
+            identity, snapshot("lead"), {"foreground": {"name": "agy", "cwd": os.getcwd()}},
+            {"block_ids": ["block:" + role for role in roles]}, snapshot("lead", *roles),
+        ]
+        result = self.invoke("--session", "current", "--review-base", "topic", "--review-language", "zh")
+        resolve.assert_called_once_with(
+            ["git", "rev-parse", "--verify", "--end-of-options", "topic^{commit}"], text=True)
+        self.assertEqual([c.args[0] for c in self.rex.call_args_list],
+                         ["whoami", "session", "block", "api", "session"])
+        split = self.rex.call_args_list[3].kwargs["payload"]["layout"]["split"]
+        tasks = result["review"]["tasks"]
+        self.assertEqual(len(set(tasks.values())), 2)
+        for side, role in zip(("before", "after"), roles):
+            block = split[side]["block"]
+            self.assertEqual(block["label"], role)
+            exe, prompt = block["options"]["command"]
+            self.assertEqual(exe, "/bin/" + role.split("-")[0])
+            self.assertTrue(prompt.startswith(f"[{tasks[role]}]"))
+            self.assertIn("git diff " + "a" * 40 + " --", prompt)
+            self.assertIn("Chinese", prompt)
+            self.assertNotIn("topic", prompt)
+            self.assertNotIn(os.getcwd(), prompt)
+
+    @patch.dict(os.environ, REX_BLOCK="block:lead")
+    def test_review_fails_closed_before_split(self):
+        for checks in [
+            [snapshot("lead", "other")],
+            [snapshot("lead"), {"foreground": {"name": "sh", "cwd": os.getcwd()}}],
+            [snapshot("lead"), {"foreground": {"name": "agy", "cwd": "/elsewhere"}}],
+            [snapshot("lead"), {"foreground": {"name": "agy", "cwd": os.getcwd()}}],
+        ]:
+            self.rex.side_effect = [identity, *checks]
+            with patch("subprocess.check_output", return_value="invalid"), self.assertRaises(ValueError):
+                self.invoke("--session", "current", "--review-base", "main")
+        self.assertFalse(any(c.args[0] == "api" for c in self.rex.call_args_list))
+
+    def test_review_cannot_be_combined_with_setup_or_external_targets(self):
+        for args in (("new",), ("--session", "session:test"), ("--session", "current", *member),
+                     ("--session", "current", "--wait-ready", "10"), ("--session", "current", "--preview")):
+            with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                self.invoke(*args, "--review-base", "main")
+        self.rex.assert_not_called()
