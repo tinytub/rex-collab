@@ -54,22 +54,35 @@ def observe(session, block, task, deadline, expected=None):
         return "inspect"
     if task is None:
         return "check_input"
-    # A turn ending is insufficient. Match an assistant line, never a quoted prompt.
-    prefix = r"[⏺•●]\s+"
-    if current[0]["app"] == "antigravity":
-        # AGY can print an unbulleted answer after its tool or turn summary.
-        for i in range(len(tail) - 1, -1, -1):
-            if tail[i].startswith("> "):
-                tail = tail[i + 1:]
-                break
-            if tail[i].startswith(("● ", "▸ ")):
-                tail = tail[i:]
-                prefix = r"(?:[⏺•●]\s+)?"
-                break
-    marker = re.compile(prefix + r"\[" + re.escape(task) + r" (DONE|BLOCKED)\]\s+\S")
-    for line in reversed(tail):
-        match = marker.match(line)
-        if match and states == {"done"}:
+    if states != {"done"} or not any(not r.get("id") for r in current):
+        return "pending"
+    return receipt(tail, task, current[0]["app"])
+
+
+def receipt(tail, task, app):
+    # A new user turn invalidates older markers. Do not match wrapped prompt text.
+    prompt = re.compile(r"^[❯›>]\s+")
+    start = next((i + 1 for i in reversed(range(len(tail))) if prompt.match(tail[i])
+                  and tail[i] != "› Ask Codex to do anything"), 0)
+    body = []
+    assistant = False
+    marker = re.compile(r"\[" + re.escape(task) + r" (DONE|BLOCKED)\](?:\s+(.+))?")
+    for line in tail[start:]:
+        if re.match(r"^(?:─{3,}|[❯›>]$|› Ask Codex to do anything|✻ |⏵|\? for shortcuts)", line):
+            break
+        bullet = re.match(r"^[⏺•●]\s+", line)
+        if bullet or (app == "antigravity" and line.startswith("▸ ")):
+            assistant = True
+        match = marker.fullmatch(line[bullet.end():] if bullet else line)
+        body.append((match, bool(bullet) or (app == "antigravity" and assistant)))
+    for i in reversed(range(len(body))):
+        match, header = body[i]
+        if not match:
+            continue
+        # A bare footer is useful when the header scrolled beyond the viewport.
+        footer = i > 0 and i == len(body) - 1 and not match[2] and (assistant or not start)
+        verdict = match[2] or (i + 1 < len(body) and not body[i + 1][0])
+        if (header and verdict) or (footer and not body[i - 1][0]):
             return "report" if match[1] == "DONE" else "blocked"
     return "pending"
 

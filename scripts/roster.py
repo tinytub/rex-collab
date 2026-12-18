@@ -1,6 +1,7 @@
 """Plan one parallel wave and reconcile its receipts. No agent or Rex side effects."""
 
 import argparse
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -47,9 +48,21 @@ def validate(team, *, bound=False):
     if not isinstance(members, list) or not members:
         raise ValueError("Expected at least one assignment")
     ownership([team["lead"], *members])
+    lead = team["lead"]
+    watch = team.get("failover", {})
+    reserved = {team.get("standby"), watch.get("standby"), *team.get("skipped", []),
+                *watch.get("skipped", [])}
     tickets = set()
     active = set()
-    reserved = {team.get("standby"), *team.get("skipped", [])}
+    if "member" in lead:
+        endpoint = required(lead, "member")
+        if endpoint in reserved:
+            raise ValueError("Reserved coordinator")
+        active.add(endpoint)
+    if "task" in lead:
+        tickets.add(required(lead, "task"))
+    if "previous" in watch:
+        tickets.add(watch["previous"]["task"])
     for member in members:
         required(member, "scope")
         required(member, "check")
@@ -80,6 +93,17 @@ def validate(team, *, bound=False):
         raise ValueError("Hybrid requires both native and Rex workers")
 
 
+    for member in members:
+        terms = {k: member[k] for k in ("role", "via", "scope", "check", "writes")}
+        terms["baseline"] = member.get("baseline")
+        data = json.dumps([team.get("baseline"), terms], sort_keys=True)
+        digest = hashlib.sha256(data.encode()).hexdigest()
+        if not bound:
+            member.setdefault("contract", digest)
+        if member.get("contract") != digest:
+            raise ValueError("Missing or changed assignment contract")
+
+
 def plan(team, native=False):
     """The host explicitly signals whether native delegation is available and authorized."""
     if "reports" in team or "checks" in team:
@@ -101,6 +125,42 @@ def plan(team, native=False):
     return team
 
 
+def takeover(team):
+    """Consume a confirmed watcher event once, keeping unrelated receipts intact."""
+    reconcile(team)
+    watch = team["failover"]
+    event = team.pop("handoff")
+    keys = ("session", "source", "standby", "role", "task")
+    if (watch["state"] not in ("armed", "active") or event["state"] != "reported"
+            or any(required(event, k) != watch[k] for k in keys)):
+        raise ValueError("Expected the matching reported handoff")
+    old = watch["task"]
+    ticket = required(event, "ticket")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", ticket) or ticket == old:
+        raise ValueError("Invalid replacement ticket")
+    if watch["role"] == "lead":
+        row = team["lead"]
+    elif watch["role"] == "worker":
+        row = next((m for m in team["members"] if m["task"] == old), None)
+    else:
+        raise ValueError("Unknown replacement role")
+    if (not row or row["writes"] or row.get("via") != "rex" or row["task"] != old
+            or row["member"] != full_id(watch["source"], "block")
+            or row["session"] != full_id(watch["session"], "session")):
+        raise ValueError("Expected a bound read-only Rex assignment")
+    target = full_id(watch.pop("standby"), "block")
+    if team.get("standby") == target:
+        del team["standby"]
+    watch.setdefault("skipped", []).append(watch["source"])
+    watch["previous"] = {"member": watch.pop("source"), "task": old}
+    watch.update(state="reported", task=ticket, source=target)
+    row.update(member=target, task=ticket)
+    team["reports"] = [r for r in team.get("reports", []) if r["task"] != old]
+    team.get("checks", {}).pop(old, None)
+    reconcile(team)
+    return team
+
+
 def reconcile(team):
     validate(team, bound=True)
     checks = team.get("checks", {})
@@ -113,7 +173,11 @@ def reconcile(team):
             raise ValueError("Duplicate receipt")
         reports[task] = report
     states = {}
-    for member in team["members"]:
+    rows = list(team["members"])
+    watch = team.get("failover", {})
+    if "previous" in watch and watch["role"] == "lead":
+        rows.append(team["lead"])
+    for member in rows:
         task = member["task"]
         report = reports.pop(task, None)
         state = "pending"
@@ -138,12 +202,13 @@ def reconcile(team):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("plan", "check"))
+    parser.add_argument("action", choices=("plan", "takeover", "check"))
     parser.add_argument("--native", action="store_true", help="host can delegate native tasks")
     args = parser.parse_args()
     team = json.load(sys.stdin)
-    if args.action == "plan":
-        print(json.dumps(plan(team, args.native), ensure_ascii=False, indent=2))
+    if args.action != "check":
+        result = plan(team, args.native) if args.action == "plan" else takeover(team)
+        print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0
     result = reconcile(team)
     print(json.dumps(result))

@@ -106,3 +106,70 @@ class RosterTests(unittest.TestCase):
         model.update(via="rex", session=api["session"])
         with self.assertRaisesRegex(ValueError, "twice"):
             plan(team, True)
+
+    def test_lead_and_reserved_panes_never_count_as_workers(self):
+        for index in (0, 1):
+            team = bound()
+            team["lead"]["member"] = team["members"][index]["member"]
+            with self.assertRaisesRegex(ValueError, "twice"):
+                reconcile(team)
+        for key in ("skipped", "standby"):
+            team = bound()
+            endpoint = team["members"][0]["member"]
+            team["failover"] = {key: [endpoint] if key == "skipped" else endpoint}
+            with self.assertRaisesRegex(ValueError, "Reserved"):
+                reconcile(team)
+
+    def test_check_rejects_changed_assignment_or_missing_contract(self):
+        for key in ("role", "scope", "check", "writes", "baseline", "contract"):
+            team = bound()
+            team["members"][0][key] = ["other"] if key == "writes" else "changed"
+            with self.assertRaisesRegex(ValueError, "contract"):
+                reconcile(team)
+        team = bound()
+        team["baseline"] = "new branch"
+        with self.assertRaisesRegex(ValueError, "contract"):
+            reconcile(team)
+
+    def handoff(self, role):
+        team = bound()
+        worker = team["members"][0]
+        team["lead"].update(via="rex", session=worker["session"], task="coord",
+                            member="block:33333333-3333-3333-3333-333333333333")
+        row = worker if role == "worker" else team["lead"]
+        team["standby"] = "block:44444444-4444-4444-4444-444444444444"
+        team["failover"] = dict(state="active", role=role, standby=team["standby"], skipped=[],
+                                session=row["session"], task=row["task"], source=row["member"])
+        team["handoff"] = dict(team["failover"], state="reported", ticket="replacement")
+        team["checks"] = {r["task"]: "checked" for r in team["reports"]}
+        return team
+
+    def test_takeover_preserves_peers_but_requires_new_verified_receipt(self):
+        for role in ("worker", "lead"):
+            team = self.handoff(role)
+            event = team["handoff"]
+            roster["takeover"](team)
+            result = reconcile(team)
+            self.assertEqual(result["states"]["replacement"], "pending")
+            self.assertNotIn(event["task"], result["states"])
+            self.assertEqual(team["failover"]["previous"]["task"], event["task"])
+            self.assertFalse(result["accepted"])
+            report = dict(task="replacement", via="rex", session=event["session"],
+                          member=event["standby"], status="DONE", evidence="new report")
+            team["reports"].append(report)
+            self.assertFalse(reconcile(team)["accepted"])
+            team["checks"]["replacement"] = "rechecked"
+            self.assertTrue(reconcile(team)["accepted"])
+            team["handoff"] = event
+            with self.assertRaises(ValueError):
+                roster["takeover"](team)
+            report["task"] = event["task"]
+            with self.assertRaises(ValueError):
+                reconcile(team)
+
+    def test_takeover_rejects_mismatched_or_incomplete_event(self):
+        for key in ("source", "task", "session", "standby", "role", "state", "ticket"):
+            team = self.handoff("worker")
+            team["handoff"][key] = team["failover"]["task"] if key == "ticket" else "submitted"
+            with self.assertRaises(ValueError):
+                roster["takeover"](team)

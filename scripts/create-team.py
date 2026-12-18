@@ -82,9 +82,10 @@ def prepare_review(view, anchor, groups, base, language):
             f"[{task}] You are a reviewer. Preserve this session name and layout. "
             f"Independently review git diff {commit} -- in this repository, read-only. "
             "Do not write, run tests, approve prompts, delegate, contact others or use Rex. "
-            "The coordinator runs tests. Report only in this pane in two lines, "
+            "The coordinator runs tests. Report only in this pane in two short lines plus a receipt, "
             f"in {language}, without names or local paths. Start with [{task} DONE] and verdict, "
-            f"then evidence. If blocked start with [{task} BLOCKED] and reason."
+            f"then evidence. If blocked start with [{task} BLOCKED] and reason. "
+            "Repeat the bracketed status by itself on the final line."
         )
     return {"base": commit, "tasks": tasks}
 
@@ -152,7 +153,7 @@ def check_existing(sid, bid, spec):
 def check_unmatched(view, excluded, missing):
     """Catch peers that would otherwise be missed without a manual pane inventory."""
     sid = view["session_id"]
-    for _, block in blocks_in(view):
+    for window, block in blocks_in(view):
         bid = block["block_id"]
         if bid in excluded or block.get("flavor") not in (None, "com.superlogical.terminal.shell"):
             continue
@@ -160,6 +161,16 @@ def check_unmatched(view, excluded, missing):
         candidates = [options["command"][0] for options in missing
                       if proc and proc.get("cwd") == options["cwd"]]
         if candidates and matches_agent(sid, bid, proc, candidates):
+            # The label alone is not evidence of a reserved pane.
+            label = block.get("label")
+            if label == window["label"] and label in ("agy-standby-codex", "agy-standby-claude"):
+                agent = label.removeprefix("agy-standby-")
+                records = rex("block", "call", "-s", sid, "-b", bid, "program_status").get("records") or []
+                if (len(records) == 1 and not records[0].get("id")
+                        and records[0].get("app") == APP_NAMES[agent]
+                        and records[0].get("owner", {}).get("pid") == proc["pid"]
+                        and records[0]["owner"].get("name") == proc["name"]):
+                    continue
             raise ValueError(f"Possible existing member in {bid}. Inspect before reuse.")
 
 
@@ -225,11 +236,14 @@ def extend(view, anchor, groups, *, preflight=False):
     return reused, added
 
 
-def bind_watch(result, apps, source, role, brief, digest):
+def bind_watch(result, apps, source, role, brief, live):
     """Only reserve dedicated panes. Never dispatch to an ordinary team member."""
     sid = result["session_id"]
     wait = failover["helpers"]["wait"]
-    if not digest:
+    if live:
+        origin, digest = live
+    else:
+        digest = None
         expected = {source: ("antigravity", os.getcwd())}
         state, blocks = wait(sid, {source: None}, 20, expected=expected)
         # A new AGY can report several transient states before replacing its shell.
@@ -243,7 +257,11 @@ def bind_watch(result, apps, source, role, brief, digest):
             state, blocks = wait(sid, {source: None}, remaining - 1, expected=expected)
         if state != "observed":
             return dict(state="inspect", reason="Check AGY readiness")
+        origin, record = failover["status"](time.monotonic() + 5, sid, source)
+        if origin[0] != "antigravity" or origin[2] != "agy" or record["state"] not in ("idle", "done"):
+            raise ValueError("Source changed before standby selection")
     skipped = []
+    result["failover"] = dict(state="inspect", role=role, source=source, skipped=skipped)
     for app in apps:
         label = "agy-standby-" + app
         groups = member_groups([(label, label, app, ".")])
@@ -255,19 +273,22 @@ def bind_watch(result, apps, source, role, brief, digest):
         if len(candidates) != 1 or candidates != [*reused.values(), *added]:
             raise ValueError("Standby changed during creation")
         spare = candidates[0]
+        result["failover"]["standby"] = spare
         state, _ = wait(sid, {spare: None}, 20, expected={spare: (APP_NAMES[app], os.getcwd())})
         if state != "observed":
-            return dict(state="inspect", reason="Check standby readiness", standby=spare)
+            return dict(result["failover"], reason="Check standby readiness")
         # A startup menu can appear shortly after the first idle status.
         if added:
             time.sleep(2)
         try:
-            failover["standby"](time.monotonic() + 5, sid, spare)
+            dest = failover["standby"](time.monotonic() + 5, sid, spare)
         except ValueError:
             skipped.append(spare)
             continue
+        if dest[0][0] != APP_NAMES[app]:
+            raise ValueError("Standby app changed during setup")
         task = "R" + uuid4().hex[:12]
-        watch = failover["launch"](sid, source, spare, role, task, brief, digest)
+        watch = failover["launch"](sid, source, spare, role, task, brief, digest, origin, dest)
         return dict(watch, skipped=skipped)
     return dict(state="inspect", reason="No empty standby", skipped=skipped)
 
@@ -303,7 +324,7 @@ def main():
     start = time.monotonic()
     role = "lead" if args.review_base else args.read_only
     apps = failover["preference"](role) if role and not args.no_failover else None
-    digest = None
+    live = None
     if apps:
         sources = [name for _, name, agent, _ in args.member if agent == "agy"]
         if len(sources) > 1 or (not sources and (role != "lead" or args.session != "current")):
@@ -340,7 +361,7 @@ def main():
             language = "Chinese" if args.review_language == "zh" else "English"
             review = prepare_review(before, target, groups, args.review_base, language)
         if apps and not sources:
-            digest = failover["live_turn"](sid, target)
+            live = failover["live_turn"](sid, target)
         reused, added = extend(before, target, groups, preflight=bool(args.wait_ready))
     else:
         name = args.name
@@ -377,7 +398,12 @@ def main():
             brief = (f"Review git diff {review['base']} -- against the project contract. "
                      f"Reconcile existing reports from {reviewers} in session {sid}. "
                      f"Do not rerun pending checks. Give the merge decision in {language}.")
-        result["failover"] = bind_watch(result, apps, source, role, brief, digest)
+        try:
+            result["failover"] = bind_watch(result, apps, source, role, brief, live)
+        except (OSError, ValueError, KeyError, TypeError, TimeoutError, subprocess.SubprocessError) as error:
+            # Review startup may already have submitted both tasks. Keep their IDs.
+            result.setdefault("failover", {}).update(state="inspect", source=source, role=role,
+                                                     reason=type(error).__name__)
     elif role:
         result["failover"] = {"state": "disabled"}
     result["setup_ms"] = round((time.monotonic() - start) * 1000)

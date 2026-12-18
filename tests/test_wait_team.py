@@ -95,3 +95,22 @@ class WaitTests(unittest.TestCase):
         self.assertEqual(self.sample(report, app="antigravity"), "report")
         self.assertEqual(self.sample(report), "pending")
         self.assertEqual(self.sample(report, "working", app="antigravity"), "pending")
+
+    def test_claude_split_header_and_long_footer(self):
+        def sample(text):
+            return self.sample(text, app="claude-code")
+        ui = "\n✻ Brewed for 52s\n────\n❯\n────\nstatus"
+        self.assertEqual(sample("⏺ [R42 DONE]\n  Two findings" + ui), "report")
+        self.assertEqual(sample("⏺ [R42 DONE]" + ui), "pending")
+        for status, result in (("DONE", "report"), ("BLOCKED", "blocked")):
+            text = f"⏺ [R42 {status}] verdict\n" + "evidence\n" * 135 + f"[R42 {status}]" + ui
+            self.assertEqual(sample(text), result)
+            self.assertEqual(self.sample(text, state="working"), "pending")
+            self.assertEqual(self.sample(text, pid=2), "inspect")
+
+    def test_footers_never_match_visible_echo_or_older_turn(self):
+        for prompt in ("❯", "›", ">"):
+            for text in ("[R42 DONE]", "evidence\n[R42 DONE]\nmore text",
+                         f"{prompt} [R42] instructions\nend with\n[R42 DONE]",
+                         f"⏺ [R42 DONE] old\n{prompt} other turn\n[R42 DONE]"):
+                self.assertEqual(self.sample(text), "pending")

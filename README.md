@@ -52,7 +52,7 @@ The caller coordinates one roster across host-native subagents and Rex panes. **
 
 > Use a hybrid team. Ask AGY in Rex to check limit validation and a native subagent to check response shape. Verify both against the contract.
 
-The coordinator checks write ownership before dispatch and matches each receipt to its worker and ticket before independent verification. The [roster helper](scripts/roster.py) checks those records offline. Only the host can start a native worker. AGY failover covers eligible Rex tasks only.
+The coordinator checks write ownership before dispatch and matches each receipt to its worker and ticket before independent verification. The [roster helper](scripts/roster.py) checks those records offline. Only the host can start a native worker. AGY failover covers eligible Rex tasks only. The [roster protocol](references/roster.md) requires a new verified receipt after takeover. Repeat the status tag on the last line of a long report so the coordinator can locate it after the header scrolls away.
 
 ## Layout
 

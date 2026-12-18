@@ -66,19 +66,24 @@ class FailoverTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     fail.status(100, "s", "b")
 
-    def simulate(self, *, change=False, send_error=False):
+    def simulate(self, *, change=False, send_error=False, refresh=False):
         src = ("antigravity", 1, "agy", "/bin/agy")
         dest = ("codex", 2, "codex", "/bin/codex")
         error = (src, dict(state="error", msg="Quota exceeded"))
         statuses = [(src, dict(state="idle")), error, error, error, (dest, dict(state="done"))]
         standby = (dest, "time", b"fingerprint")
-        with patch.object(fail, "emit"), patch.object(fail.time, "sleep"), \
+        screens = [["> [job1] private pane text"]] * 2
+        if refresh:
+            statuses.insert(1, (src, dict(state="idle", updated_at="now")))
+            screens.insert(0, ["> earlier"])
+        with patch.object(fail, "emit") as emitted, patch.object(fail.time, "sleep"), \
                 patch.object(fail, "status", side_effect=statuses), \
                 patch.object(fail, "standby", side_effect=[standby, None if change else standby]), \
                 patch.object(fail, "read_rex", return_value='{"endpoint":"unix:///test"}'), \
-                patch.object(fail, "screen", return_value=["> [job1] private pane text"]), \
+                patch.object(fail, "screen", side_effect=screens), \
                 patch.dict(fail.helpers, observe=lambda *args: "report"), \
                 patch.object(fail.subprocess, "run") as send:
+            self.emitted = emitted
             self.send = send
             if send_error:
                 send.side_effect = TimeoutError
@@ -146,3 +151,47 @@ class FailoverTests(unittest.TestCase):
             self.assertNotEqual(before, fail.standby(100, "s", "b"))
             with self.assertRaises(ValueError):
                 fail.standby(100, "s", "b")
+
+    def test_lead_turn_includes_wrapped_prompt(self):
+        digest = fail.source_prompt(["> review", "first branch", "● Working"], 0)
+        record = {"state": "error", "msg": "Quota exceeded"}
+        self.assertTrue(fail.native_quota(record, ["> review", "first branch", "Error: x"], "job1", digest))
+        with self.assertRaisesRegex(ValueError, "turn changed"):
+            fail.native_quota(record, ["> review", "second branch"], "job1", digest)
+
+    def test_managed_binding_requires_both_pins_and_launcher_commit(self):
+        from io import StringIO
+        self.args.managed = True
+        for source, standby, reason in ((9, 2, "Source changed"), (1, 9, "Standby changed")):
+            self.args.source_pin = fail.pin(("antigravity", source, "agy", "/bin/agy"))
+            self.args.standby_pin = fail.pin((("codex", standby, "codex", "/bin/codex"), "time", b"fingerprint"))
+            with self.assertRaisesRegex(ValueError, reason):
+                self.simulate()
+            self.send.assert_not_called()
+        self.args.standby_pin = fail.pin((("codex", 2, "codex", "/bin/codex"), "time", b"fingerprint"))
+        with patch.object(sys, "stdin", StringIO("")):
+            self.assertEqual(self.simulate(), 1)
+        self.send.assert_not_called()
+
+    def test_launcher_timeout_cannot_leave_authorized_child(self):
+        with patch.object(fail, "DEFAULT_ROOT", self.root), patch.object(fail.subprocess, "Popen") as popen, \
+                patch.object(fail.time, "monotonic", side_effect=[0, 16]):
+            proc = popen.return_value
+            proc.poll.return_value = None
+            a = self.args
+            result = fail.launch(a.session, a.source, a.standby, a.role, a.task, "brief", None, "origin", "dest")
+        self.assertEqual(result["state"], "inspect")
+        proc.stdin.write.assert_called_once_with('"brief"\n')
+        proc.terminate.assert_called_once()
+        proc.wait.assert_called_once()
+        self.assertEqual(json.loads(Path(result["events"]).read_text())["state"], "cancelled")
+
+    def test_worker_ignores_idle_refresh_before_short_turn(self):
+        self.args.role = "worker"
+        self.args.before_dispatch = True
+        self.assertEqual(self.simulate(refresh=True), 0)
+        self.send.assert_called_once()
+        self.assertIn("replacement worker", self.send.call_args.kwargs["input"])
+        self.assertEqual(self.emitted.call_args.args, ("reported",))
+        for field in ("session", "role", "source", "standby", "task"):
+            self.assertEqual(self.emitted.call_args.kwargs[field], getattr(self.args, field))
