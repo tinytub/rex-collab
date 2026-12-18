@@ -7,6 +7,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import time
 from uuid import uuid4
 
 
@@ -169,6 +170,7 @@ def main():
                         metavar=("WINDOW", "ROLE", "AGENT", "DIR"))
     parser.add_argument("--preview", action="store_true", help="preview a new team offline")
     args = parser.parse_args()
+    start = time.monotonic()
     groups = member_groups(args.member)
     if args.preview:
         if args.session:
@@ -206,7 +208,8 @@ def main():
     if (view["label"] != name or set(chosen) != expected or len(actual) != len(expected)
             or set(actual) != set(added) | set(reused.values())):
         raise ValueError(f"Team changed in {sid}. Inspect before dispatch.")
-    return {"session_id": sid, "blocks": chosen, "added": added, "reused": reused}
+    return {"session_id": sid, "blocks": chosen, "added": added, "reused": reused,
+            "setup_ms": round((time.monotonic() - start) * 1000)}
 
 
 if __name__ == "__main__":

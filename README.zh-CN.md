@@ -8,9 +8,9 @@
 
 *这段 Rex 实录来自一个演示仓库，已脱敏并剪辑为 30 秒。Claude Code 和 Codex CLI 独立发现了相同的两处回归，AGY 复跑测试后确认了这两个问题。*
 
-假设你在 Rex 里只开了一个 AGY，正在看一个准备合并到 `main` 的分支。直接告诉它：
+假设你在 Rex 里只开了一个 AGY，正在看一个准备合并到 `main` 的分支。可以这样发起评审。
 
-> 用 rex-collab，在当前窗口右边补一个 Claude Code 和一个 Codex CLI。让它们各自只读评审当前分支相对 main 的改动，互相不看结论。你核对分歧，按严重程度列出问题和对应的文件行号。
+> 用 rex-collab，先在当前窗口右侧补齐 Claude Code 和 Codex CLI，派发后再看代码。让两人独立只读评审当前分支相对 main 的改动，各自在原窗格回报。你同步验证，用 wait-team.py 等齐报告，核对分歧后按严重程度列出问题和文件行号。
 
 `rex-collab` 是非官方 Skill。它复用官方 `rex` 的终端操作，在此基础上约定分工、回报和验收。普通终端操作继续用 `rex`。无需额外的 MCP 服务或消息中转进程。
 
@@ -79,6 +79,21 @@ python3 "$HOME/.agents/skills/rex-collab/scripts/create-team.py" --session curre
 - `current` 会核对当前 Block 的身份。`@here` 指向它所在的窗口，`verify` 不存在时会新建标签页。
 - 从外部补员时，把 `current` 换成已核实的完整 Block ID。仅提供完整 Session ID 时，所有窗口都要写名字，不能用 `@here`。
 - 查看返回的 `added` 和 `reused`。同名角色的 CLI 或目录不匹配时先检查原成员。多个窗口逐个生效，中途失败先读回布局，再补缺项。
+
+## 缩短独立评审的等待时间
+
+明确基线和验证命令后，主控把相同材料分别交给两人，先就绪的成员先开始。对只读任务，主控利用评审时间独立验证。涉及写入时，仍等实现完成后再验收。
+
+日常只需上面的提示词。排查延迟时，`create-team.py` 的 `setup_ms` 只计创建或复用的脚本用时。用完整 ID 调用 [wait-team.py](scripts/wait-team.py)，两条命令分别在派发前和验收时使用。
+
+```sh
+python3 scripts/wait-team.py --session "$sid" --ready "$a" "$b" --timeout 15
+python3 scripts/wait-team.py --session "$sid" --report "$a" "$task_a" --report "$b" "$task_b" --timeout 90
+```
+
+- `check_input` 提醒主控核对进程、目录和空输入框。每位成员使用返回的全新 `task`，约定以 `[任务号 DONE] 结论` 或 `[任务号 BLOCKED] 原因` 开头回报。
+- 脚本只读 Rex，不发送任务，不打印终端内容。`observed_ms` 从本次等待开始计算。`report` 是候选回报，主控仍要读回原文。缺少 hooks 或终端格式不同可能需要人工核对。
+- 退出码 0 表示发现可检查的输入框或收齐候选回报，1 表示需要检查，124 表示超时。保留已回报者的状态，只跟进待处理成员。
 
 ## 使用边界
 

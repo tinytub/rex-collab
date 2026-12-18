@@ -10,7 +10,7 @@ Coordinate Antigravity CLI (AGY), Claude Code and Codex CLI in [Rex](https://www
 
 Suppose AGY is the only terminal open in Rex. Try this in that conversation.
 
-> Use rex-collab to put Claude Code and Codex CLI to my right. Have each independently review this branch against main, read-only. Keep their findings separate until both finish. Check disagreements and report issues by severity with file and line references.
+> Use rex-collab to add Claude Code and Codex CLI on the right. Dispatch before inspecting the code. Ask each to review this branch against main independently, read-only, and report in their own pane. Verify in parallel, use wait-team.py to collect both reports, then resolve disagreements and list issues by severity with file and line references.
 
 This unofficial skill uses the official `rex` skill for terminal operations. It adds team selection, task handoffs and result verification. No separate MCP server or message relay is required.
 
@@ -79,6 +79,21 @@ python3 "$HOME/.agents/skills/rex-collab/scripts/create-team.py" --session curre
 - `current` checks the caller’s identity. `@here` selects its window. A missing `verify` tab is created.
 - Outside Rex, substitute a verified full Block ID for `current`. With a full Session ID alone, name every window explicitly. `@here` needs a Block.
 - Check `added` and `reused`. If the role’s directory or CLI differs, inspect the existing member. Changes apply one window at a time. After partial failure, inspect the layout before retrying.
+
+## Faster independent reviews
+
+Give both reviewers the same baseline, contract and exact verification command. Each can start as soon as its pane is ready. The coordinator checks the evidence in parallel for read-only reviews. When a task edits files, wait for the changes before reviewing them.
+
+The example prompt above is enough for normal use. To diagnose latency, `setup_ms` from `create-team.py` measures setup or reuse only. Run [wait-team.py](scripts/wait-team.py) with full IDs before dispatch and again when collecting reports.
+
+```sh
+python3 scripts/wait-team.py --session "$sid" --ready "$a" "$b" --timeout 15
+python3 scripts/wait-team.py --session "$sid" --report "$a" "$task_a" --report "$b" "$task_b" --timeout 90
+```
+
+- On `check_input`, verify the foreground process, directory and empty prompt. Use each new `task` as its review ID. Ask for a reply starting with `[ID DONE] verdict` or `[ID BLOCKED] reason`.
+- The helper only reads Rex. It never sends input or prints terminal content. Each `observed_ms` measures time since this wait started. Read each candidate `report` in its pane. Missing hooks or different terminal formatting can require a manual check.
+- Exit code 0 indicates a prompt to check or all candidate reports found. Code 1 calls for inspection and 124 means timeout. Keep partial results and follow up only with pending members.
 
 ## Boundaries
 
