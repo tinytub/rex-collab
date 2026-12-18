@@ -4,11 +4,15 @@ import argparse
 import json
 import os
 from pathlib import Path
+import runpy
 import shutil
 import subprocess
 import sys
 import time
 from uuid import uuid4
+
+
+APP_NAMES = {"agy": "antigravity", "claude": "claude-code", "codex": "codex"}
 
 
 def layout(blocks, direction="horizontal"):
@@ -82,10 +86,25 @@ def inspect(target):
     return view
 
 
+def blocks_in(view):
+    for window in view["windows"]:
+        for layer in window["layers"]:
+            for block in layer["blocks"]:
+                yield window, block
+
+
 def block_ids(view):
-    return {block["block_id"]: (window, block["label"])
-            for window in view["windows"] for layer in window["layers"]
-            for block in layer["blocks"]}
+    return {block["block_id"]: (window, block["label"]) for window, block in blocks_in(view)}
+
+
+def matches_agent(sid, bid, proc, candidates):
+    for exe in candidates:
+        if proc.get("path") == os.path.realpath(exe) or proc.get("name") == Path(exe).name:
+            return True
+    apps = {APP_NAMES[Path(exe).name] for exe in candidates}
+    status = rex("block", "call", "-s", sid, "-b", bid, "program_status")
+    return any(r.get("app") in apps and r.get("owner", {}).get("pid") == proc["pid"]
+               for r in status.get("records") or [])
 
 
 def check_existing(sid, bid, spec):
@@ -94,20 +113,30 @@ def check_existing(sid, bid, spec):
     exe = options["command"][0]
     if not proc or proc.get("cwd") != options["cwd"]:
         raise ValueError(f"Inactive role or wrong directory: {bid}")
-    if proc.get("path") == os.path.realpath(exe) or proc.get("name") == Path(exe).name:
-        return
-    status = rex("block", "call", "-s", sid, "-b", bid, "program_status")
-    app = {"agy": "antigravity", "claude": "claude-code", "codex": "codex"}[Path(exe).name]
-    if not any(r.get("app") == app and r.get("owner", {}).get("pid") == proc["pid"]
-               for r in status.get("records") or []):
-        raise ValueError(f"Expected {app} in {bid}, found {proc.get('name')}")
+    if not matches_agent(sid, bid, proc, [exe]):
+        raise ValueError(f"Expected {APP_NAMES[Path(exe).name]} in {bid}, found {proc.get('name')}")
 
 
-def extend(view, anchor, groups):
+def check_unmatched(view, excluded, missing):
+    """Catch peers that would otherwise be missed without a manual pane inventory."""
+    sid = view["session_id"]
+    for _, block in blocks_in(view):
+        bid = block["block_id"]
+        if bid in excluded or block.get("flavor") not in (None, "com.superlogical.terminal.shell"):
+            continue
+        proc = rex("block", "call", "-s", sid, "-b", bid, "process")["foreground"]
+        candidates = [options["command"][0] for options in missing
+                      if proc and proc.get("cwd") == options["cwd"]]
+        if candidates and matches_agent(sid, bid, proc, candidates):
+            raise ValueError(f"Possible existing member in {bid}. Inspect before reuse.")
+
+
+def extend(view, anchor, groups, *, preflight=False):
     sid = view["session_id"]
     current = block_ids(view)
     reused = {}
     changes = []
+    missing_specs = []
     for label, nodes in groups.items():
         if label == "@here":
             if anchor not in current:
@@ -125,6 +154,7 @@ def extend(view, anchor, groups):
             found = [bid for bid, (_, name) in current.items() if name == role]
             if not found:
                 missing.append(node)
+                missing_specs.append(node["block"]["options"])
                 continue
             bid = found[0]
             if len(found) != 1 or bid == anchor or current[bid][0] != window:
@@ -152,7 +182,9 @@ def extend(view, anchor, groups):
             "layout": layout(missing, "vertical"),
         }))
 
-    # Validate all existing roles before the first mutation.
+    # Validate all existing roles and unmatched panes before the first mutation.
+    if preflight and missing_specs:
+        check_unmatched(view, {anchor, *reused.values()}, missing_specs)
     added = []
     for method, payload in changes:
         payload.update(focus=False, idempotency_key=str(uuid4()))
@@ -169,13 +201,19 @@ def main():
     parser.add_argument("--member", nargs=4, action="append", required=True,
                         metavar=("WINDOW", "ROLE", "AGENT", "DIR"))
     parser.add_argument("--preview", action="store_true", help="preview a new team offline")
+    parser.add_argument("--wait-ready", type=int, metavar="SECONDS",
+                        help="wait up to SECONDS for members to be ready for input")
     args = parser.parse_args()
+    if args.wait_ready is not None and args.wait_ready <= 0:
+        parser.error("--wait-ready requires a positive number of seconds")
     start = time.monotonic()
     groups = member_groups(args.member)
     if args.preview:
-        if args.session:
-            parser.error("--preview is offline and requires a new session name")
+        if args.session or args.wait_ready is not None:
+            parser.error("--preview is offline and requires a new session name without --wait-ready")
         return team_spec(args.name, groups)
+    if args.wait_ready:
+        wait = runpy.run_path(str(Path(__file__).with_name("wait-team.py")))["wait"]
     identity = rex("whoami", "--json")
     if not identity["endpoint"].startswith("unix://"):
         raise ValueError("Use a local Rex server for local agent paths")
@@ -188,7 +226,7 @@ def main():
         before = inspect(target)
         sid = before["session_id"]
         name = before["label"]
-        reused, added = extend(before, target, groups)
+        reused, added = extend(before, target, groups, preflight=bool(args.wait_ready))
     else:
         name = args.name
         spec = team_spec(name, groups)
@@ -208,12 +246,37 @@ def main():
     if (view["label"] != name or set(chosen) != expected or len(actual) != len(expected)
             or set(actual) != set(added) | set(reused.values())):
         raise ValueError(f"Team changed in {sid}. Inspect before dispatch.")
-    return {"session_id": sid, "blocks": chosen, "added": added, "reused": reused,
-            "setup_ms": round((time.monotonic() - start) * 1000)}
+    result = {
+        "session_id": sid,
+        "session_label": view["label"],
+        "blocks": chosen,
+        "added": added,
+        "reused": reused,
+        "setup_ms": round((time.monotonic() - start) * 1000),
+    }
+    if args.wait_ready is not None:
+        wait_start = time.monotonic()
+        expected = {}
+        for nodes in groups.values():
+            for node in nodes:
+                spec = node["block"]
+                options = spec["options"]
+                app = APP_NAMES[Path(options["command"][0]).name]
+                expected[chosen[spec["label"]]] = (app, options["cwd"])
+        status, ready_blocks = wait(sid, dict.fromkeys(expected), args.wait_ready, expected=expected)
+        result["ready"] = {
+            "status": status,
+            "wait_ms": round((time.monotonic() - wait_start) * 1000),
+            "blocks": ready_blocks,
+        }
+    return result
 
 
 if __name__ == "__main__":
     try:
-        print(json.dumps(main(), ensure_ascii=False, indent=2))
+        output = main()
+        print(json.dumps(output, ensure_ascii=False, indent=2))
+        if "ready" in output:
+            sys.exit({"observed": 0, "attention": 1, "timeout": 124}[output["ready"]["status"]])
     except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as error:
         sys.exit(f"Team setup failed: {error}")

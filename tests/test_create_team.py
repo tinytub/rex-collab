@@ -1,3 +1,7 @@
+from contextlib import redirect_stderr
+from io import StringIO
+import json
+from subprocess import CompletedProcess
 import os
 from importlib.util import module_from_spec, spec_from_file_location
 import unittest
@@ -87,6 +91,7 @@ class RexTeamTests(unittest.TestCase):
         self.assertFalse(any(c.kwargs["payload"]["focus"] for c in writes))
         self.assertEqual(writes[0].kwargs["payload"]["anchor_id"], "block:lead")
         self.assertEqual(writes[1].kwargs["payload"]["window_label"], "verify")
+        self.assertEqual(first["session_label"], "backup")
         self.assertEqual(first["blocks"], second["reused"])
         self.assertEqual(second["added"], [])
 
@@ -135,3 +140,41 @@ class RexTeamTests(unittest.TestCase):
         write = self.rex.call_args_list[2]
         self.assertEqual(write.args[2:5], ("-s", "session:test", "session.new_split"))
         self.assertEqual(write.kwargs["payload"]["anchor_id"], "block:other")
+
+    def test_combined_preflight_stops_at_an_unnamed_peer_before_mutation(self):
+        for name in ("claude", "node"):
+            self.rex.side_effect = [
+                identity, snapshot("lead", "shell"),
+                {"foreground": {"cwd": str(Path.cwd()), "pid": 9, "name": name}},
+                {"records": [{"app": "claude-code", "owner": {"pid": 9}}]},
+            ]
+            with self.assertRaisesRegex(ValueError, "existing member"):
+                self.invoke("--session", "block:lead", "--wait-ready", "5", *member)
+            self.assertFalse(any(c.args[0] == "api" for c in self.rex.call_args_list))
+
+    def test_combined_setup_keeps_block_ids_and_checks_app_and_directory(self):
+        for app, cwd, state in (("claude-code", str(Path.cwd()), "check_input"),
+                                ("codex", str(Path.cwd()), "inspect"),
+                                ("claude-code", "/wrong", "inspect")):
+            self.rex.side_effect = [identity, snapshot("lead"), {"block_ids": ["block:api"]},
+                                    snapshot("lead", "api")]
+            with patch("subprocess.run") as read:
+                read.side_effect = [
+                    CompletedProcess([], 0, stdout=text) for text in [
+                        json.dumps({"records": [{"app": app, "state": "idle", "owner": {"pid": 9}}]}),
+                        "private screen",
+                        json.dumps({"foreground": {"cwd": cwd, "pid": 9}}),
+                    ]
+                ]
+                result = self.invoke("--session", "block:lead", "--wait-ready", "5", *member)
+            self.assertEqual(result["added"], ["block:api"])
+            self.assertEqual(result["ready"]["blocks"]["block:api"]["state"], state)
+            self.assertIn("wait_ms", result["ready"])
+            self.assertNotIn("private screen", str(result))
+            self.assertNotIn(cwd, str(result))
+
+    def test_invalid_wait_never_mutates(self):
+        for args in (("--preview", "--wait-ready", "2"), ("--wait-ready", "0")):
+            with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                self.invoke("backup", *args, *member)
+        self.rex.assert_not_called()

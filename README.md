@@ -84,7 +84,9 @@ python3 "$HOME/.agents/skills/rex-collab/scripts/create-team.py" --session curre
 
 Give both reviewers the same baseline, contract and exact verification command. Each can start as soon as its pane is ready. The coordinator checks the evidence in parallel for read-only reviews. When a task edits files, wait for the changes before reviewing them.
 
-The example prompt above is enough for normal use. To diagnose latency, `setup_ms` from `create-team.py` measures setup or reuse only. Run [wait-team.py](scripts/wait-team.py) with full IDs before dispatch and again when collecting reports.
+For independent reviews, add `--wait-ready 15` to the setup command. This checks for existing agents in the same directory before adding reviewers and waits up to 15 seconds after setup. If another pane could already serve a requested role, inspect it before continuing. Check `session_label` and look up each Block ID in `ready.blocks`. Even if the wait times out, keep the returned IDs. The fields `setup_ms` and `ready.wait_ms` measure setup and waiting separately.
+
+Use [wait-team.py](scripts/wait-team.py) for pending members or reports. Skip the first command for members that already have a task ID.
 
 ```sh
 python3 scripts/wait-team.py --session "$sid" --ready "$a" "$b" --timeout 15

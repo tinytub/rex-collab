@@ -20,8 +20,8 @@ class WaitTests(unittest.TestCase):
     def setUp(self):
         self.read = self.enterContext(patch.object(team, "read_rex"))
 
-    def sample(self, text, state="done", pid=1):
-        status = {"state": state, "app": "codex", "owner": {"pid": pid}}
+    def sample(self, text, state="done", pid=1, app="codex"):
+        status = {"state": state, "app": app, "owner": {"pid": pid}}
         self.read.side_effect = [json.dumps({"records": [status]}), text,
                                  '{"foreground":{"pid":1}}']
         return team.observe(sid, a, "R42", 99)
@@ -87,3 +87,11 @@ class WaitTests(unittest.TestCase):
                     redirect_stderr(StringIO()), self.assertRaises(SystemExit):
                 team.main()
         self.read.assert_not_called()
+
+    def test_agy_plain_report_after_tools_but_not_wrapped_prompt(self):
+        echo = "> [R42] review and reply with\n  [R42 DONE] verdict"
+        self.assertEqual(self.sample(echo, app="antigravity"), "pending")
+        report = echo + "\n● Ran tests\n  [R42 DONE] passed" + "\n  detail" * 48
+        self.assertEqual(self.sample(report, app="antigravity"), "report")
+        self.assertEqual(self.sample(report), "pending")
+        self.assertEqual(self.sample(report, "working", app="antigravity"), "pending")

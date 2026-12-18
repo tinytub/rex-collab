@@ -11,8 +11,8 @@ description: Coordinate Rex agents. For authorized team reviews, start or reuse 
 
 已有明确的范围、成员和分工，或可由下表唯一确定时，直接执行以下顺序。只读评审也适用。遵守宿主的计划模式和审批。身份、授权、范围或写入依赖不明确时，先解决对应问题。
 
-1. **先启动**。在首批操作中加载官方指南、确认仓库根目录、分支、工作区状态、目标会话和已有成员。按下文核实复用，缺员一次补齐。此时不读业务源码、跑测试、读组队脚本源码或逐条查帮助。已确认的信息可复用。脚本内置 whoami、当前 Block 和角色检查。宿主已知限制本机 Rex 时，直接按宿主流程申请本次所需权限。拒绝后不换路径反复试探，不绕过审批。
-2. **就绪一个，派发一个**。独立任务无需等齐。按下文检查进程、目录和输入框，各用一次 `send --submit`。只组队就停在就绪检查。派发前不做自己的业务分析。
+1. **先启动**。加载官方指南，核对仓库、分支、工作区状态和目标会话。Rex 内明确的独立评审优先用下文的 `create-team.py --session current … --wait-ready 15`。脚本已检查当前 Block、已有角色和潜在重复成员。身份和布局已明确时无需另跑 whoami、ls 和 inspect。冲突、外部候选或布局不明时按下文检查。派发前不读业务源码、不跑测试、不逐条查帮助。遵守宿主的沙箱与审批，拒绝后不换路径重试。
+2. **就绪一个，派发一个**。按 `ready.blocks` 分别处理。对 `check_input` 重新核对目标进程、目录和当前屏幕，确认是空输入框后各用一次 `send --submit`。只组队就停在就绪检查。仅对 `pending` 成员继续等待，禁止自动发送或代批。
 3. **并行验收**。独立只读任务派发后立即检查契约、diff 和测试，等待其他成员时先做互不影响的工作。原窗格回报用下文 `wait-team.py --report`，不安排固定长定时器。收齐后仅复核分歧和基线变化，证据未变不重复跑测试。涉及写操作时仍按依赖顺序执行。
 
 ## 主控与命名
@@ -65,7 +65,7 @@ rex capture -s "$target" -b "$target" --trim --unwrap | awk 'NF' | tail -12
 
 1. 确认实际项目目录，不要拿 Desktop 空会话目录代替项目。
 2. 在 Rex 内默认就地补齐当前 Session，主控留在原 Pane。用户指定新 Session 时才另建。Desktop 先按任务查找匹配团队，核实后用其完整 ID 补齐，无匹配才用稳定的任务名新建。同名异任务、身份不明或多个候选时不要自动改名、重试或派发。
-3. 通过 `rex session inspect "$target" --json` 核对现有角色。核实已有 Agent 的 CLI、目录和职责，沿用其真实角色名，不因重复请求重开或重复派发。已有未命名成员如 `shell` 先按进程和任务识别，可直接用完整 ID 复用，不要默认把它当成空位。主控本身不列入成员。
+3. 未使用组合检查或遇到冲突时，通过 `rex session inspect "$target" --json` 核对现有角色。核实已有 Agent 的 CLI、目录和职责，沿用其真实角色名，不因重复请求重开或重复派发。已有未命名成员如 `shell` 先按进程和任务识别，可直接用完整 ID 复用，不要默认把它当成空位。主控本身不列入成员。
 4. 优先采用用户明确布局。一个 Window 是一个标签页，Pane 是其中的分屏，终端 Pane 对应一个 Block。同阶段并排比较优先 Pane。主控在左，右侧一人或上下两人。默认每页最多三个 Pane。跨阶段、需要整屏日志、已有无关窗格或分屏后明显拥挤时用命名 Window。可用 `rex block call -s "$target" -b "$target" size` 估算。未连接客户端时用任务关系判断。已有窗口不重排。
 
 ### 一次提交需要的成员
@@ -76,7 +76,8 @@ rex capture -s "$target" -b "$target" --trim --unwrap | awk 'NF' | tail -12
 # Independent review beside the caller in Rex.
 python3 "$skill_dir/scripts/create-team.py" --session current \
   --member @here claude-reviewer claude "$repo" \
-  --member @here codex-reviewer codex "$repo"
+  --member @here codex-reviewer codex "$repo" \
+  --wait-ready 15
 
 # Implementation and a separate verification tab.
 python3 "$skill_dir/scripts/create-team.py" --session current \
@@ -94,11 +95,12 @@ python3 "$skill_dir/scripts/create-team.py" demo-api \
 
 - `--session current` 核对 whoami 和 REX_BLOCK。无法自动识别时，只有独立核实完整 Block ID 后才用 `--session "$block_id"` 代替。`@here` 表示该 Block 所在窗口，不能仅传 Session ID。命名窗口存在则补分屏，不存在则后台创建。仅新团队支持离线 `--preview`。
 - 查看输出中的 `session_id`、`blocks`、`added` 和 `reused`。脚本不发送任务。增量修改按窗口逐项生效，失败或超时先读回实际布局，只补缺项，不关闭已有成员。
+- 可选 `--wait-ready N` 在创建或复用后额外等至多 N 秒，不能与 `--preview` 同用。补员前若有未匹配角色在同目录运行所需 CLI，先停止并人工核对。成功建队后即使等待受阻或超时，仍返回成员 ID 和 `ready`，无需重新建队。用 `session_label` 核对会话名，按 `blocks` 中的 ID 查 `ready.blocks`，沿用脚本生成的任务号。`setup_ms` 计组队时间，`ready.wait_ms` 只计等待时间。
 - 创建后核对会话名、角色、目录、前台进程和空输入框。等 CLI 就绪再发送，登录、信任和授权提示交用户。只要求搭建时报告并待命。派发时提供任务号、实际会话名、角色、范围、验收标准、允许联系的成员和回传方式。
 
 ### 有界等待
 
-需要等启动或等原窗格简报时，优先用 [scripts/wait-team.py](scripts/wait-team.py)。只传本轮已核实的完整 ID。同一批已就绪的成员一起派发。两个命令分阶段运行。
+未用上述组合检查、仍有成员未就绪或等原窗格简报时，优先用 [scripts/wait-team.py](scripts/wait-team.py)。只传本轮已核实的完整 ID。同一批已就绪的成员一起派发。已经有 `check_input` 和任务号的成员跳过第一条命令。
 
 ```sh
 # Before dispatch, check each candidate and use its fresh task ID.
@@ -143,4 +145,4 @@ printf '%s' "$message" | rex send --submit -s "$target" -b "$target"
 - **跟进**，发送成功只表示已提交输入。用户要结果时，在当前轮次用有界等待或间隔检查跟进，必要时订阅指定 session 的事件并及时停止。常驻 Agent 的单轮结束不能用 `rex wait` 判断。`done`、进程退出或超时均不能替代带任务号的结果。超时先核对是否已接收，不盲目重发。
 - **验收**，核对任务号、目标、基线、实际 diff、报告或测试记录。区分已发送、已接收、受阻、已回报和已验证。明确哪些是对方自述、哪些已经独立复核。
 
-需要计时或复盘时，使用已有工具时间戳记录请求、成员创建或复用、各自就绪、接收、交付和主控结束。只汇报耗时，缺少节点时注明，不将轮询发现时间当作完成时间，不累加并行耗时。
+脚本用时不包含宿主规划和调用间隔。需要计时或复盘时，使用已有工具时间戳记录请求、成员创建或复用、各自就绪、接收、交付和主控结束。只汇报耗时，缺少节点时注明，不将轮询发现时间当作完成时间，不累加并行耗时。

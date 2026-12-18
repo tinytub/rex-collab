@@ -27,12 +27,12 @@ def read_rex(deadline, *args):
     ).stdout
 
 
-def observe(session, block, task, deadline):
+def observe(session, block, task, deadline, expected=None):
     target = ("-s", session, "-b", block)
     records = json.loads(read_rex(deadline, "block", "call", *target, "program_status"))
     records = records.get("records") or []
     screen = read_rex(deadline, "capture", *target, "--trim", "--unwrap")
-    tail = [line.strip() for line in screen.splitlines() if line.strip()][-25:]
+    tail = [line.strip() for line in screen.splitlines() if line.strip()][-100:]
     if any(re.search(r"trust (this|the) (folder|directory|project)|sign in to continue|"
                      r"allow this (command|action)|do you want to proceed|是否信任|需要登录",
                      line, re.I) for line in tail[-10:]):
@@ -50,10 +50,23 @@ def observe(session, block, task, deadline):
         return "inspect"
     if "working" in states:
         return "pending"
+    if expected is not None and (current[0]["app"], proc.get("cwd")) != expected:
+        return "inspect"
     if task is None:
         return "check_input"
     # A turn ending is insufficient. Match an assistant line, never a quoted prompt.
-    marker = re.compile(r"[⏺•●]\s+\[" + re.escape(task) + r" (DONE|BLOCKED)\]\s+\S")
+    prefix = r"[⏺•●]\s+"
+    if current[0]["app"] == "antigravity":
+        # AGY can print an unbulleted answer after its tool or turn summary.
+        for i in range(len(tail) - 1, -1, -1):
+            if tail[i].startswith("> "):
+                tail = tail[i + 1:]
+                break
+            if tail[i].startswith(("● ", "▸ ")):
+                tail = tail[i:]
+                prefix = r"(?:[⏺•●]\s+)?"
+                break
+    marker = re.compile(prefix + r"\[" + re.escape(task) + r" (DONE|BLOCKED)\]\s+\S")
     for line in reversed(tail):
         match = marker.match(line)
         if match and states == {"done"}:
@@ -61,7 +74,7 @@ def observe(session, block, task, deadline):
     return "pending"
 
 
-def wait(session, targets, timeout):
+def wait(session, targets, timeout, *, expected=None):
     start = time.monotonic()
     deadline = start + timeout
     results = {block: {"state": "pending"} for block in targets}
@@ -70,7 +83,7 @@ def wait(session, targets, timeout):
             if results[block]["state"] != "pending":
                 continue
             try:
-                state = observe(session, block, task, deadline)
+                state = observe(session, block, task, deadline, expected[block] if expected else None)
             except (TimeoutError, subprocess.TimeoutExpired):
                 return "timeout", results
             except (subprocess.CalledProcessError, OSError, ValueError, TypeError, KeyError):
@@ -108,8 +121,10 @@ def main():
     if args.report and (len(set(targets.values())) != len(targets) or any(
             not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", task) for task in targets.values())):
         parser.error("Use distinct alphanumeric task IDs with optional '-' or '_'")
+    start = time.monotonic()
     status, results = wait(args.session, targets, args.timeout)
-    print(json.dumps({"status": status, "blocks": results}))
+    print(json.dumps({"status": status, "blocks": results,
+                      "wait_ms": round((time.monotonic() - start) * 1000)}))
     return {"observed": 0, "attention": 1, "timeout": 124}[status]
 
 

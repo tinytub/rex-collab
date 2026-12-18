@@ -84,7 +84,9 @@ python3 "$HOME/.agents/skills/rex-collab/scripts/create-team.py" --session curre
 
 明确基线和验证命令后，主控把相同材料分别交给两人，先就绪的成员先开始。对只读任务，主控利用评审时间独立验证。涉及写入时，仍等实现完成后再验收。
 
-日常只需上面的提示词。排查延迟时，`create-team.py` 的 `setup_ms` 只计创建或复用的脚本用时。用完整 ID 调用 [wait-team.py](scripts/wait-team.py)，两条命令分别在派发前和验收时使用。
+独立评审时可在组队命令末尾加 `--wait-ready 15`。补员前若发现同目录已有其他窗格运行所需 CLI，脚本会停下来供你核实。建队后最多再等 15 秒，按 `session_label` 核对会话名，用 Block ID 查 `ready.blocks`。即使等待超时也保留已创建的成员 ID。`setup_ms` 和 `ready.wait_ms` 分别记录组队和等待用时。
+
+用 [wait-team.py](scripts/wait-team.py) 跟进未就绪成员或收集报告。已有任务号的成员跳过第一条命令。
 
 ```sh
 python3 scripts/wait-team.py --session "$sid" --ready "$a" "$b" --timeout 15
