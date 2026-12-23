@@ -54,6 +54,14 @@ The caller coordinates one roster across host-native subagents and Rex panes. **
 
 The coordinator checks write ownership before dispatch and matches each receipt to its worker and ticket before independent verification. The [roster helper](scripts/roster.py) checks those records offline. Only the host can start a native worker. AGY failover covers eligible Rex tasks only. The [roster protocol](references/roster.md) requires a new verified receipt after takeover. Repeat the status tag on the last line of a long report so the coordinator can locate it after the header scrolls away.
 
+## Review feedback and drift
+
+Ask for **independent reviews** to give everyone the same full scope. A broad check can instead split coverage by risk. For a fix, ask for an incremental check of the original finding and affected callers. Assign each deliverable and test to one owner.
+
+Long reviews can return `[ID PROGRESS] 1 evidence and remaining work` before a final verdict. Increment the number for each update. Add `--follow --timeout 900` to the report command below to stream JSON events with adaptive polling. After 180 seconds without a new checkpoint, `stalled` prompts inspection while observation continues. Silence never authorizes takeover. Only a verified final report counts.
+
+For a single Git repository, run `roster.py plan --native --snapshot` at its root. The final check flags changes to HEAD, staged, unstaged and non-ignored untracked files. Recheck affected code with fresh tickets. This detects drift between observations and cannot freeze a workspace. See the [review protocol](references/roster.md).
+
 ## Planning and role preferences
 
 The caller stays in charge. Ask for a plan, or let the coordinator identify unresolved design choices and dependencies. A planner can work alongside read-only investigators. Once the coordinator verifies the plan, implementation runs in separate waves followed by independent review. Simple fixes, reviews, diagnostics and tasks with a valid plan skip planning unless requested.

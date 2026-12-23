@@ -20,11 +20,11 @@ class WaitTests(unittest.TestCase):
     def setUp(self):
         self.read = self.enterContext(patch.object(team, "read_rex"))
 
-    def sample(self, text, state="done", pid=1, app="codex"):
+    def sample(self, text, state="done", pid=1, app="codex", follow=False):
         status = {"state": state, "app": app, "owner": {"pid": pid}}
         self.read.side_effect = [json.dumps({"records": [status]}), text,
                                  '{"foreground":{"pid":1}}']
-        return team.observe(sid, a, "R42", 99)
+        return team.observe(sid, a, "R42", 99, follow=follow)
 
     def test_echo_and_earlier_task_are_not_reports(self):
         self.assertEqual(self.sample("› [R42 DONE] echo\n• [R41 DONE] old"), "pending")
@@ -114,3 +114,60 @@ class WaitTests(unittest.TestCase):
                          f"{prompt} [R42] instructions\nend with\n[R42 DONE]",
                          f"⏺ [R42 DONE] old\n{prompt} other turn\n[R42 DONE]"):
                 self.assertEqual(self.sample(text), "pending")
+
+    def test_live_progress_needs_a_current_foreground_header_and_evidence(self):
+        text = "⏺ [R42 PROGRESS] 1 found issue"
+        self.assertEqual(self.sample(text, "working", follow=True), 1)
+        self.assertEqual(self.sample(text, "working"), "pending")
+        self.assertEqual(self.sample(text, "done", follow=True), "pending")
+        self.assertEqual(self.sample(text, "working", pid=2, follow=True), "inspect")
+        for line in ("❯ " + text, text + "\n❯ new task", "• [R42 PROGRESS] 1",
+                     "• [R42 DONE] premature", "• [R41 PROGRESS] 1 stale"):
+            self.assertEqual(self.sample(line, "working", follow=True), "running")
+
+    def test_simulated_agy_and_input_precedence(self):
+        line = "▸ [R42 PROGRESS] 2 validated"
+        self.assertEqual(self.sample(line, "working", app="antigravity", follow=True), 2)
+        self.assertEqual(self.sample(line + "\nDo you want to proceed?", "working",
+                                     app="antigravity", follow=True), "waiting_input")
+        self.assertEqual(self.sample("▸ [R42 DONE] verified", app="antigravity", follow=True), "report")
+        self.assertEqual(self.sample("⏺ [R42 FAILED] build", follow=True), "failed")
+
+    def test_follow_stalls_once_recovers_and_never_repolls_a_report(self):
+        now = [0]
+        delays = []
+        events = []
+        def advance(delay):
+            now[0] += delay
+            delays.append(delay)
+        with patch.object(team, "observe", side_effect=[
+                "running", "report", 1, 1, 1, 1, 1, 2, "report"]) as observe, \
+                patch.object(team.time, "monotonic", side_effect=lambda: now[0]), \
+                patch.object(team.time, "sleep", side_effect=advance):
+            status, results = team.wait(sid, {a:"A", b:"B"}, 60, emit=events.append, stall=3)
+        self.assertEqual([x["state"] for x in events],
+                         ["running", "report", "progress", "stalled", "progress", "report"])
+        self.assertEqual([x["step"] for x in events if x["state"] == "progress"], [1, 2])
+        self.assertEqual(status, "observed")
+        self.assertEqual(results[a]["observed_ms"], sum(delays) * 1000)
+        self.assertGreater(max(delays), 1)
+        self.assertEqual(sum(c.args[1] == b for c in observe.call_args_list), 1)
+
+    def test_follow_timeout_and_attention_do_not_disclose_text_or_accept_progress(self):
+        events = []
+        self.read.side_effect = ['{"records":[{"app":"codex","owner":{"pid":1},"state":"working"}]}',
+                                 '• [A PROGRESS] 1 private', '{"foreground":{"pid":1}}', TimeoutError()]
+        status, results = team.wait(sid, {a:"A", b:"B"}, 10, emit=events.append)
+        self.assertEqual((status, results[a]["state"]), ("timeout", "progress"))
+        self.assertNotIn("private", json.dumps([events, results]))
+        for state in ("failed", "waiting_input", "inspect", "blocked"):
+            with patch.object(team, "observe", return_value=state):
+                self.assertEqual(team.wait(sid, {a:"A"}, 10, emit=events.append)[0], "attention")
+
+    def test_follow_waits_for_background_child_even_with_a_visible_verdict(self):
+        primary = {"state": "done", "app": "claude-code", "owner": {"pid": 1}}
+        for child_state, expected in (("working", "running"), ("done", "report")):
+            child = dict(primary, id="child", state=child_state)
+            self.read.side_effect = [json.dumps({"records": [primary, child]}),
+                                     "⏺ [R42 DONE] verified", '{"foreground":{"pid":1}}']
+            self.assertEqual(team.observe(sid, a, "R42", 99, follow=True), expected)

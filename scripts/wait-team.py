@@ -27,7 +27,7 @@ def read_rex(deadline, *args):
     ).stdout
 
 
-def observe(session, block, task, deadline, expected=None):
+def observe(session, block, task, deadline, expected=None, *, follow=False):
     target = ("-s", session, "-b", block)
     records = json.loads(read_rex(deadline, "block", "call", *target, "program_status"))
     records = records.get("records") or []
@@ -36,8 +36,8 @@ def observe(session, block, task, deadline, expected=None):
     if any(re.search(r"trust (this|the) (folder|directory|project)|sign in to continue|"
                      r"allow this (command|action)|do you want to proceed|是否信任|需要登录",
                      line, re.I) for line in tail[-10:]):
-        return "blocked"
-    if not records or all(r["state"] == "working" for r in records):
+        return "waiting_input" if follow else "blocked"
+    if not records or not follow and all(r["state"] == "working" for r in records):
         return "pending"
     proc = json.loads(read_rex(deadline, "block", "call", *target, "process"))["foreground"]
     current = [r for r in records if proc and r.get("owner", {}).get("pid") == proc["pid"]]
@@ -48,30 +48,59 @@ def observe(session, block, task, deadline, expected=None):
     states = {r["state"] for r in current}
     if not states <= {"working", "idle", "done"}:
         return "inspect"
-    if "working" in states:
-        return "pending"
     if expected is not None and (current[0]["app"], proc.get("cwd")) != expected:
         return "inspect"
+    if "working" in states:
+        if not follow:
+            return "pending"
+        if any(not r.get("id") and r["state"] == "working" for r in current):
+            return progress(tail, task, current[0]["app"]) or "running"
+        return "running"
     if task is None:
         return "check_input"
     if states != {"done"} or not any(not r.get("id") for r in current):
         return "pending"
-    return receipt(tail, task, current[0]["app"])
+    return receipt(tail, task, current[0]["app"], follow=follow)
 
 
-def receipt(tail, task, app):
+def turn_start(tail):
     # A new user turn invalidates older markers. Do not match wrapped prompt text.
     prompt = re.compile(r"^[❯›>]\s+")
     start = next((i + 1 for i in reversed(range(len(tail))) if prompt.match(tail[i])
                   and tail[i] != "› Ask Codex to do anything"), 0)
-    body = []
-    assistant = False
-    marker = re.compile(r"\[" + re.escape(task) + r" (DONE|BLOCKED)\](?:\s+(.+))?")
+    return start
+
+
+def lines(tail, start):
     for line in tail[start:]:
         if re.match(r"^(?:─{3,}|[❯›>]$|› Ask Codex to do anything|✻ |⏵|\? for shortcuts)", line):
             break
+        yield line
+
+
+def progress(tail, task, app):
+    # Require an assistant header and a monotonically increasing checkpoint number.
+    marker = re.compile(r"^([⏺•●▸])\s+\[" + re.escape(task) + r" PROGRESS\]\s+([1-9]\d{0,5})\s+\S")
+    step = 0
+    start = turn_start(tail)
+    for line in lines(tail, start):
+        match = marker.match(line)
+        if match and (match[1] != "▸" or app == "antigravity"):
+            step = max(step, int(match[2]))
+    return step
+
+
+def receipt(tail, task, app, *, follow=False):
+    body = []
+    assistant = False
+    marker = re.compile(r"\[" + re.escape(task) + r" (DONE|BLOCKED|FAILED)\](?:\s+(.+))?")
+    start = turn_start(tail)
+    for line in lines(tail, start):
         bullet = re.match(r"^[⏺•●]\s+", line)
-        if bullet or (app == "antigravity" and line.startswith("▸ ")):
+        if app == "antigravity" and line.startswith("▸ "):
+            line = line[2:].strip()
+            assistant = True
+        if bullet:
             assistant = True
         match = marker.fullmatch(line[bullet.end():] if bullet else line)
         body.append((match, bool(bullet) or (app == "antigravity" and assistant)))
@@ -83,35 +112,64 @@ def receipt(tail, task, app):
         footer = i > 0 and i == len(body) - 1 and not match[2] and (assistant or not start)
         verdict = match[2] or (i + 1 < len(body) and not body[i + 1][0])
         if (header and verdict) or (footer and not body[i - 1][0]):
+            if match[1] == "FAILED":
+                return "failed" if follow else "inspect"
             return "report" if match[1] == "DONE" else "blocked"
     return "pending"
 
 
-def wait(session, targets, timeout, *, expected=None):
+def wait(session, targets, timeout, *, expected=None, emit=None, stall=180):
     start = time.monotonic()
     deadline = start + timeout
     results = {block: {"state": "pending"} for block in targets}
+    follow = emit is not None
+    last = dict.fromkeys(targets, start)
+    steps = dict.fromkeys(targets, 0)
+    delay = 1
+    active = {"pending", "running", "progress", "stalled"}
     while time.monotonic() < deadline:
+        changed = False
         for block, task in targets.items():
-            if results[block]["state"] != "pending":
+            previous = results[block]["state"]
+            if previous not in active:
                 continue
             try:
-                state = observe(session, block, task, deadline, expected[block] if expected else None)
+                state = observe(session, block, task, deadline, expected[block] if expected else None, follow=follow)
             except (TimeoutError, subprocess.TimeoutExpired):
                 return "timeout", results
             except (subprocess.CalledProcessError, OSError, ValueError, TypeError, KeyError):
                 state = "inspect"
-            if state != "pending":
-                elapsed = round((time.monotonic() - start) * 1000)
+            now = time.monotonic()
+            elapsed = round((now - start) * 1000)
+            if follow:
+                if isinstance(state, int):
+                    if state > steps[block]:
+                        last[block], steps[block] = now, state
+                        state = "progress"
+                    else:
+                        state = "running"
+                if state in ("pending", "running"):
+                    if now - last[block] >= stall:
+                        state = "stalled"
+                    elif previous == "progress" and state == "running":
+                        continue
+                if state == previous and state != "progress":
+                    continue
+                changed = True
+                results[block] = {"state": state, "observed_ms": elapsed, "step": steps[block]}
+                emit({"block": block, "task": task, **results[block]})
+            elif state != "pending":
                 results[block] = {"state": state, "observed_ms": elapsed}
                 if state == "check_input":
                     results[block]["task"] = "R" + secrets.token_hex(4)
         states = {item["state"] for item in results.values()}
-        if states & {"blocked", "inspect"}:
+        if states & {"blocked", "inspect", "waiting_input", "failed"}:
             return "attention", results
-        if "check_input" in states or "pending" not in states:
+        if "check_input" in states or not states & active:
             return "observed", results
-        time.sleep(max(0, min(1, deadline - time.monotonic())))
+        if follow:
+            delay = 1 if changed else min(5, delay + 1)
+        time.sleep(max(0, min(delay, deadline - time.monotonic())))
     return "timeout", results
 
 
@@ -122,7 +180,11 @@ def main():
     mode.add_argument("--ready", nargs="+", metavar="BLOCK")
     mode.add_argument("--report", action="append", nargs=2, metavar=("BLOCK", "TASK"))
     parser.add_argument("--timeout", type=int, default=60)
+    parser.add_argument("--follow", action="store_true", help="stream report transitions as JSON lines")
+    parser.add_argument("--stall-after", type=int, default=180, help="seconds without a new checkpoint")
     args = parser.parse_args()
+    if (args.follow and not args.report) or args.stall_after <= 0:
+        parser.error("Follow requires reports and a positive stall interval")
     pairs = args.report or [(block, None) for block in args.ready]
     try:
         full_id(args.session, "session")
@@ -135,7 +197,11 @@ def main():
             not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", task) for task in targets.values())):
         parser.error("Use distinct alphanumeric task IDs with optional '-' or '_'")
     start = time.monotonic()
-    status, results = wait(args.session, targets, args.timeout)
+    def emit(event):
+        print(json.dumps(event), flush=True)
+
+    status, results = wait(args.session, targets, args.timeout,
+                           emit=emit if args.follow else None, stall=args.stall_after)
     print(json.dumps({"status": status, "blocks": results,
                       "wait_ms": round((time.monotonic() - start) * 1000)}))
     return {"observed": 0, "attention": 1, "timeout": 124}[status]

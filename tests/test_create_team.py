@@ -203,6 +203,8 @@ class RexTeamTests(unittest.TestCase):
             self.assertEqual(exe, "/bin/" + role.split("-")[0])
             self.assertTrue(prompt.startswith(f"[{tasks[role]}]"))
             self.assertIn("git diff " + "a" * 40 + " --", prompt)
+            self.assertIn(f"[{tasks[role]} PROGRESS] 1", prompt)
+            self.assertIn("continue the full review", prompt)
             self.assertIn("Chinese", prompt)
             self.assertNotIn("topic", prompt)
             self.assertNotIn(os.getcwd(), prompt)

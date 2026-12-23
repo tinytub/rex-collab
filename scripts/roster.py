@@ -3,6 +3,8 @@
 import argparse
 import hashlib
 import json
+import os
+import subprocess
 from pathlib import Path
 import re
 import runpy
@@ -14,6 +16,72 @@ full_id = runpy.run_path(str(Path(__file__).with_name("wait-team.py")))["full_id
 MODES = ("auto", "rex-only", "hybrid")
 DUTIES = ("planner", "implementer", "reviewer")
 CLI = {"agy": "agy", "claude-code": "claude", "claude": "claude", "codex": "codex"}
+
+
+def snapshot():
+    """Record dirty paths only. A different HEAD invalidates the entire review."""
+    def git(*args):
+        return subprocess.check_output(["git", "--no-optional-locks", *args])
+
+    if git("rev-parse", "--show-prefix").strip():
+        raise ValueError("Run from the repository root")
+    head = git("rev-parse", "--verify", "HEAD").decode().strip()
+    entries = git("status", "--porcelain=v2", "-z", "--untracked-files=all",
+                  "--no-renames", "--ignore-submodules=none")
+    paths = {}
+    for entry in entries.split(b"\0"):
+        if not entry:
+            continue
+        if entry.startswith(b"? "):
+            name = entry[2:]
+        elif entry.startswith(b"1 "):
+            fields = entry.split(b" ", 8)
+            if fields[2] != b"N...":
+                raise ValueError("Review changed submodules separately")
+            name = fields[8]
+        else:
+            raise ValueError("Resolve conflicts before review")
+        path = Path(os.fsdecode(name))
+        digest = hashlib.sha256(entry + b"\0")
+        # Never read a deleted child through a replacement directory symlink.
+        if any(parent.is_symlink() for parent in path.parents):
+            digest.update(b"missing")
+        elif path.is_symlink():
+            digest.update(b"link" + os.readlink(name))
+        elif path.is_file():
+            digest.update(b"file")
+            with path.open("rb") as src:
+                for chunk in iter(lambda: src.read(131072), b""):
+                    digest.update(chunk)
+        elif not path.exists() or path.is_dir() and not name.endswith(b"/"):
+            digest.update(b"missing")
+        else:
+            raise ValueError("Unsupported worktree entry")
+        paths[os.fsdecode(name)] = digest.hexdigest()
+    return {"head": head, "paths": paths}
+
+
+def drift(before):
+    after = snapshot()
+    if before["head"] != after["head"]:
+        return {"full_review": True}
+    old, new = before["paths"], after["paths"]
+    changed = sorted(k for k in old.keys() | new.keys() if old.get(k) != new.get(k))
+    return {"recheck": changed} if changed else {}
+
+
+def check_review(team):
+    mode = team["review"]
+    members = team["members"]
+    if mode not in ("independent", "complementary", "incremental"):
+        raise ValueError("Unknown review mode")
+    if any(m["writes"] or m.get("duty", "reviewer") != "reviewer" for m in members):
+        raise ValueError("Assign read-only reviewers in a review wave")
+    scopes = {" ".join(required(m, "scope").split()).casefold() for m in members}
+    if mode == "independent" and len(scopes) != 1:
+        raise ValueError("Independent reviewers need the same full scope")
+    if mode == "complementary" and len(scopes) != len(members):
+        raise ValueError("Give each complementary reviewer a distinct scope")
 
 
 def required(row, key):
@@ -121,6 +189,8 @@ def validate(team, *, bound=False):
         raise ValueError("Expected at least one assignment")
     ownership([team["lead"], *members])
     check_planning(team)
+    if "review" in team:
+        check_review(team)
     lead = team["lead"]
     watch = team.get("failover", {})
     reserved = {team.get("standby"), watch.get("standby"), *team.get("skipped", []),
@@ -174,6 +244,10 @@ def validate(team, *, bound=False):
         terms = {k: member[k] for k in ("role", "via", "scope", "check", "writes")}
         if "duty" in member:
             terms["duty"] = member["duty"]
+        if "review" in team:
+            terms["review"] = team["review"]
+        if "snapshot" in team:
+            terms["snapshot"] = team["snapshot"]
         terms["baseline"] = member.get("baseline")
         data = json.dumps([team.get("baseline"), terms], sort_keys=True)
         digest = hashlib.sha256(data.encode()).hexdigest()
@@ -274,15 +348,30 @@ def reconcile(team):
         raise ValueError("Receipt for unknown task")
     if any(states.get(task) != "accepted" for task in checks):
         raise ValueError("Cannot verify an unknown, blocked or missing receipt")
-    return {"states": states, "accepted": all(s == "accepted" for s in states.values())}
+    changes = drift(team["snapshot"]) if "snapshot" in team else {}
+    if changes:
+        states = {k: "stale" if v == "accepted" else v for k, v in states.items()}
+    return {"states": states, "accepted": all(s == "accepted" for s in states.values()), **changes}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("plan", "takeover", "check"))
+    parser.add_argument("action", choices=("plan", "takeover", "check", "snapshot", "drift"))
     parser.add_argument("--native", action="store_true", help="host can delegate native tasks")
+    parser.add_argument("--snapshot", action="store_true", help="bind a Git review at plan time")
     args = parser.parse_args()
+    if args.snapshot and args.action != "plan":
+        parser.error("--snapshot requires plan")
+    if args.action == "snapshot":
+        print(json.dumps(snapshot()))
+        return 0
+    if args.action == "drift":
+        changes = drift(json.load(sys.stdin))
+        print(json.dumps(changes))
+        return int(bool(changes))
     team = json.load(sys.stdin)
+    if args.snapshot:
+        team["snapshot"] = snapshot()
     if args.action != "check":
         result = plan(team, args.native) if args.action == "plan" else takeover(team)
         print(json.dumps(result, ensure_ascii=False, indent=2))
@@ -295,5 +384,5 @@ def main():
 if __name__ == "__main__":
     try:
         sys.exit(main())
-    except (ValueError, KeyError, TypeError, AttributeError, OSError, RuntimeError) as error:
+    except (ValueError, KeyError, TypeError, AttributeError, OSError, RuntimeError, subprocess.CalledProcessError) as error:
         sys.exit(f"Invalid roster: {error}")

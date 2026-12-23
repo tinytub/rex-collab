@@ -1,5 +1,8 @@
 from pathlib import Path
 import runpy
+from contextlib import chdir
+import json
+import subprocess
 import tempfile
 import unittest
 
@@ -191,3 +194,83 @@ class RosterTests(unittest.TestCase):
                         watch[key] = "unrelated"
                     with self.assertRaises(ValueError):
                         reconcile(team)
+
+
+class ReviewTests(unittest.TestCase):
+    def test_review_scope_and_ownership(self):
+        data = wave()
+        data["review"] = "independent"
+        with self.assertRaisesRegex(ValueError, "same full scope"):
+            plan(data, True)
+        data["members"][1]["scope"] = "Check api"
+        plan(data, True)
+        data["review"] = "incremental"
+        with self.assertRaisesRegex(ValueError, "contract"):
+            roster["validate"](data)
+        data["review"] = "complementary"
+        with self.assertRaisesRegex(ValueError, "distinct"):
+            plan(data, True)
+        data = wave()
+        data["review"] = "complementary"
+        plan(data, True)
+        data["members"][0]["writes"] = ["src"]
+        with self.assertRaisesRegex(ValueError, "read-only"):
+            plan(data, True)
+
+    def test_progress_cannot_pass_as_a_final_receipt(self):
+        data = bound()
+        data["reports"][0]["status"] = "PROGRESS"
+        with self.assertRaisesRegex(ValueError, "DONE or BLOCKED"):
+            reconcile(data)
+
+    def git(self, *args):
+        subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=test@example.invalid",
+                        "-c", "commit.gpgsign=false", *args], check=True, capture_output=True)
+
+    def repo(self):
+        self.enterContext(chdir(self.enterContext(tempfile.TemporaryDirectory())))
+        self.git("init")
+        Path("src").write_text("first")
+        self.git("add", "src")
+        self.git("commit", "-m", "test: fixture")
+
+    def test_incremental_recheck_index_dirty_untracked_deleted_links_and_head(self):
+        self.repo()
+        snap = roster["snapshot"]
+        drift = roster["drift"]
+        Path("src").write_text("local")
+        Path("new name").write_text("private content")
+        Path("link").symlink_to("src")
+        before = snap()
+        self.assertNotIn("private content", json.dumps(before))
+        self.assertEqual(drift(before), {})
+        self.git("add", "src")
+        self.assertEqual(drift(before), {"recheck": ["src"]})
+        staged = snap()
+        Path("src").write_text("dirty")
+        Path("new name").write_text("changed")
+        self.assertEqual(drift(staged), {"recheck": ["new name", "src"]})
+        Path("link").unlink()
+        Path("src").unlink()
+        self.assertEqual(drift(staged), {"recheck": ["link", "new name", "src"]})
+        self.git("commit", "-m", "test: advance")
+        self.assertEqual(drift(before), {"full_review": True})
+
+    def test_changed_content_invalidates_checked_receipts_until_new_wave(self):
+        self.repo()
+        data = bound()
+        for row in data["members"]:
+            row.pop("contract")
+        data["snapshot"] = roster["snapshot"]()
+        data["review"] = "incremental"
+        roster["validate"](data)
+        data["checks"] = {r["task"]: "verified" for r in data["reports"]}
+        self.assertTrue(reconcile(data)["accepted"])
+        Path("src").write_text("different")
+        result = reconcile(data)
+        self.assertFalse(result["accepted"])
+        self.assertEqual(set(result["states"].values()), {"stale"})
+        self.assertEqual(result["recheck"], ["src"])
+        data["snapshot"] = roster["snapshot"]()
+        with self.assertRaisesRegex(ValueError, "contract"):
+            reconcile(data)

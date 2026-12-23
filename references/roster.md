@@ -53,6 +53,22 @@ JSON
 4. 向用户展示两边的成员、职责、任务号和状态。将完整 ID 留在主控清单。已发任务按原通道等待；原生看宿主回执，Rex 看原窗格。部分失败要记录已有成员，不能整组重建。来源不确定时标为待核实。
 5. 一个原生失败不能触发 AGY 故障转移。为受监控的只读角色填好 `via`（rex）、`session`、`member`、`task`，主控用 `lead` 行。核实监控日志及候补回报后，把完整的 `reported` 事件放入顶层 `handoff`，将清单从 stdin 交给 `python3 -B "$skill_dir/scripts/roster.py" takeover`。以返回清单继续验收。它核对原任务、角色、会话和双方 ID，仅释放对应候补，保留 `failover.previous` 及新票，停用原窗格和旧票。新票必须重新提供回执和核实依据，主控接管也一样。Rex 替补看不到原生回执时必须说明缺口，不得认定全队已验收。
 
+## 评审协议
+
+只读评审在 plan 输入中加顶层 `review`。明确独立全量时填 `independent`，各行使用同一完整 `scope`。互补评审填 `complementary`，为每人列不同覆盖项和检查。复核填 `incremental`，在 `scope` 列明原问题、变化文件和关联接口。脚本检查只读、职责和范围文本一致性。实际覆盖和依赖仍由主控核实。方案、实施等非评审轮省略该项。
+
+同仓评审从 Git 根运行以下命令，主控在上下文中保留清单。仅用 stdin 和 stdout，避免提交清单或向成员传递无关文件名。
+
+```sh
+python3 -B "$skill_dir/scripts/roster.py" plan --native --snapshot
+# Bind actual worker IDs, final reports and coordinator checks before checking.
+python3 -B "$skill_dir/scripts/roster.py" check
+```
+
+`snapshot` 绑定 HEAD 和 Git 状态列出的暂存、工作区修改、非忽略未跟踪路径及内容摘要。软链接记录目标文本。纯 Rex 可单独用 `snapshot` 子命令，再将原 JSON 交给 `drift`，无变化返回空对象和退出码 0。发现变化退出 1，`recheck` 给出变化路径，`full_review` 表示 HEAD 变化。清单 check 遇到变化时已核实项标为 stale，禁止直接替换原摘要。用新基线、新票复核变化和受影响范围，与原轮未受影响的证据合并验收。主控判断影响面，无法界定时升级全量。冲突、变化的子模块或特殊文件需单独核实。
+
+指纹仅比较两个时间点，无法发现中途改写后还原、Git 忽略或隐藏的修改。它不冻结文件。工作区很大或包含敏感未跟踪文件时用干净的隔离副本。纯进度仅供跟进，失败经核实按 BLOCKED 记录，不能通过检查。
+
 ## 主控验收
 
 主控把绑定后的清单送给 `python3 -B "$skill_dir/scripts/roster.py" check`。追加顶层 `reports` 数组，每项含原通道实际返回的 `task`、`via`、`member`、Rex 的 `session`、`status`（DONE 或 BLOCKED）和非空 `evidence`。仅收录核实过来源的回报。不能照抄清单作为收到回复的证明。任务分配、发出和命令退出都不能作完成证明。
