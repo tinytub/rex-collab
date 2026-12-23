@@ -107,3 +107,18 @@ class PreferenceTests(unittest.TestCase):
         row["duty"] = "implementer"
         with self.assertRaisesRegex(ValueError, "contract"):
             roster["reconcile"](data)
+
+    def test_reuse_needs_verified_cli_when_exclusions_apply(self):
+        data = wave("reviewer", exclude=["agy"])
+        row = data["members"][0]
+        row.pop("duty")
+        row.update(via="rex", session="session:11111111-1111-1111-1111-111111111111",
+                   member="block:22222222-2222-2222-2222-222222222222")
+        with self.assertRaisesRegex(ValueError, "verified"):
+            plan(data)
+        row["agent"] = "agy"
+        with self.assertRaisesRegex(ValueError, "available"):
+            plan(data)
+        data = wave("reviewer", exclude=["agy"])
+        data["members"][0].update(session=row["session"], member=row["member"], agent="claude-code")
+        self.assertEqual(plan(data)["members"][0]["agent"], "claude")

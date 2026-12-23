@@ -309,6 +309,8 @@ def main():
                         help="wait up to SECONDS for members to be ready for input")
     parser.add_argument("--read-only", choices=["lead", "worker"],
                         help="AGY role for a read-only assignment. Supply its safe brief on stdin.")
+    parser.add_argument("--exclude", action="append", default=[], choices=[*APP_NAMES, "claude-code"],
+                        help="exclude a Rex CLI from this team and standby selection (repeatable)")
     parser.add_argument("--no-failover", action="store_true", help="skip the user policy for this team")
     args = parser.parse_args()
     if args.read_only and (args.preview or args.review_base is not None):
@@ -323,9 +325,15 @@ def main():
         parser.error("--wait-ready requires a positive number of seconds")
     start = time.monotonic()
     role = "lead" if args.review_base else args.read_only
+    excluded = {"claude" if cli == "claude-code" else cli for cli in args.exclude}
+    if any(agent in excluded for _, _, agent, _ in args.member) or (role and "agy" in excluded):
+        raise ValueError("Requested Rex CLI is excluded for this team")
     apps = failover["preference"](role) if role and not args.no_failover else None
     live = None
     if apps:
+        apps = [app for app in apps if app not in excluded]
+        if not apps:
+            raise ValueError("No permitted standby. Inspect exclusions or explicitly use --no-failover.")
         sources = [name for _, name, agent, _ in args.member if agent == "agy"]
         if len(sources) > 1 or (not sources and (role != "lead" or args.session != "current")):
             parser.error("Specify one AGY member or use a current AGY lead")

@@ -362,3 +362,17 @@ class RexTeamTests(unittest.TestCase):
             team.bind_watch(dict(session_id="session:test", added=[], reused={}), ["codex"],
                             "block:lead", "lead", "brief", ("source", "digest"))
         launch.assert_not_called()
+
+    def test_exclusion_reaches_members_and_standbys_before_setup(self):
+        with self.assertRaisesRegex(ValueError, "excluded"):
+            self.invoke("backup", *member, "--exclude", "claude-code")
+        args = ["backup", "--member", "dev", "api", "agy", ".", "--read-only", "worker"]
+        with patch.dict(team.failover, preference=lambda role: ["codex", "claude"]):
+            with self.assertRaisesRegex(ValueError, "standby"):
+                self.invoke(*args, "--exclude", "codex", "--exclude", "claude")
+            self.rex.assert_not_called()
+            self.rex.side_effect = [identity, {"sessions": []}, {"session_id": "session:test",
+                                    "initial_windows": [{"block_ids": ["block:api"]}]}, snapshot("api")]
+            with patch("sys.stdin", StringIO("approved")), patch.object(team, "bind_watch") as bind:
+                self.invoke(*args, "--exclude", "codex")
+            self.assertEqual(bind.call_args.args[1], ["claude"])

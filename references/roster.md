@@ -27,7 +27,7 @@ JSON
 主控理解自然语言，按阶段提交一轮可并行的分工，用户无需填写参数。角色名 `role` 保持唯一，职责 `duty` 可重复，取 `planner`、`implementer` 或 `reviewer`，独立取证可不填。已核实的复用成员和用户点名的 CLI 填 `agent`，这会固定 Rex 通道。原生任务用 `via: native`。
 
 - 开发任务可传 `planning`。其中 `complex` 表示存在未决设计或复杂依赖，`ready` 表示现有计划仍有效，`requested` 表示明确要求本轮规划。均为布尔值，缺省为假。明确要求或复杂且无有效计划时，主控或成员必须有 `duty: planner`，否则本轮省掉规划员。纯评审和排障省略 `planning`。规划轮禁止写入或同时实施。脚本检查分工，不会自动新增角色、替主控判断计划质量或启动下一轮。
-- 用户偏好读取自 `~/.config/rex-collab/config.toml`，Python 3.11+。只在新选 Rex 成员时使用，按顺序选 PATH 中第一个允许的 CLI。支持 `agy`、`codex`、`claude-code`（命令名 `claude`）。本轮禁止的 CLI 写入顶层 `exclude`。若点名成员或整条偏好列表均不可用，报告缺口。不得借候补、默认值或原生任务绕过限制。需要独立评审时避开原实现者。可执行文件存在不代表已登录或有配额。
+- 用户偏好读取自 `~/.config/rex-collab/config.toml`，Python 3.11+。只在新选 Rex 成员时使用，按顺序选 PATH 中第一个允许的 CLI。支持 `agy`、`codex`、`claude-code`（命令名 `claude`）。本轮禁止的 Rex CLI 写入顶层 `exclude`，按原值逐项传给组队命令，例如 `--exclude agy --exclude codex`。有排除项时，复用成员必须填已核实的 `agent`。候补全被排除时组队会在创建前停止，按用户要求核对是否允许本轮不启用接管。若点名成员或整条偏好列表均不可用，报告缺口。不得借候补、默认值或原生任务绕过限制。需要独立评审时避开原实现者。可执行文件存在不代表已登录或有配额。
 - 无对应配置时保留原选人流程，主控核对排除项后补全 CLI。按计划结果调用 `create-team.py --member WINDOW ROLE AGENT DIR`，原生行不传。接管配置和角色排序互不授权，`check` 不重读当前偏好。
 
 例如已有用户偏好且需要规划一项迁移时，主控可用以下清单。收齐只读结果后核实计划，再以 `"planning":{"ready":true}` 和新的任务号单独安排实施。

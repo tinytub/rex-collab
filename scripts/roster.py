@@ -93,18 +93,18 @@ def select_agents(team):
             continue
         if "agent" in row:
             choices = cli_names([row["agent"]])
+        elif "member" in row and (excluded or "duty" in row):
+            raise ValueError("Supply the verified agent for an existing Rex member")
         elif "duty" in row:
-            if "member" in row:
-                raise ValueError("Supply the verified agent for an existing Rex member")
             if preferences is None:
                 settings = runpy.run_path(str(Path(__file__).with_name("settings.py")))["section"]
-                preferences = settings("preferences")
+                preferences = {d: cli_names(order) for d, order in settings("preferences").items()}
                 for duty, order in preferences.items():
-                    if duty not in DUTIES or not cli_names(order):
+                    if duty not in DUTIES or not order:
                         raise ValueError(f"Invalid preference for {duty}")
             if row["duty"] not in preferences:
                 continue
-            choices = cli_names(preferences[row["duty"]])
+            choices = preferences[row["duty"]]
         else:
             continue
         for name in choices:
