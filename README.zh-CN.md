@@ -54,6 +54,21 @@ Desktop 在 Rex 外没有可接收回信的终端。执行者把带任务号的�
 
 主控用[一份清单](references/roster.md)核对写入范围、分工和回执。原生成员由宿主启动，不占 Rex 窗格。AGY 接管只覆盖符合条件的 Rex 任务。接管后旧票失效，新票需重新核验。长报告在末行重复状态标记，方便主控在首行滚出屏幕后定位回报。
 
+## 按需规划与角色偏好
+
+谁发起谁主控。明确要求设计或开发中有未决架构、契约和复杂依赖时，先安排只读规划，可并行取证。主控核实计划后分轮实施，再独立验收。简单修复、评审、排障或已有有效方案时默认省略规划。
+
+例如，在 `~/.config/rex-collab/config.toml` 中添加以下可选设置（Python 3.11+），优先让 AGY 设计方案和执行计划，Claude Code 实现，Codex 评审。
+
+```toml
+[preferences]
+planner = ["agy", "codex", "claude-code"]
+implementer = ["claude-code", "codex"]
+reviewer = ["codex", "claude-code"]
+```
+
+本轮指令和合适的已有分工优先。[清单助手](references/roster.md)为每个配置了偏好的 Rex 职责按顺序选择允许且已安装的 CLI。点名成员不可用时不会自行替换。原生委派和被动接管仍各自遵循授权规则。手工使用 `--member` 时沿用指定的 CLI。
+
 ## 什么时候分屏，什么时候开标签页
 
 | Rex 对象 | 适用场景 |

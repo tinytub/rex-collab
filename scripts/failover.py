@@ -256,15 +256,7 @@ def monitor(args, root, brief):
 
 def preference(role):
     """Only a user-installed policy can opt a team into unattended handoff."""
-    path = Path.home() / ".config/rex-collab/config.toml"
-    if not path.exists():
-        return None
-    if sys.version_info < (3, 11):
-        raise ValueError("Failover configuration requires Python 3.11+")
-    import tomllib
-    with path.open("rb") as f:
-        policy = tomllib.load(f).get("failover", {})
-    require(isinstance(policy, dict), "Invalid failover configuration")
+    policy = runpy.run_path(str(Path(__file__).with_name("settings.py")))["section"]("failover")
     if policy.get("enabled", False) is False:
         return None
     require(policy.get("enabled") is True and policy.get("mode") == "passive"

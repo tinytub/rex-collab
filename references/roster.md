@@ -22,9 +22,32 @@ JSON
 
 每行一个角色、一个任务。写入用实际文件或目录的路径列表，含主控、生成文件和共享配置，读任务填空数组。多仓用绝对路径。拒绝重名、重号、相同或父子路径交叉，包含软链接。另行检查硬链接、大小写别名、共享索引、端口和读写依赖。冲突时分离 worktree 或分轮串行，先完成依赖再开下一轮。路径检查不提供沙箱隔离。
 
+## 按需规划与角色偏好
+
+主控理解自然语言，按阶段提交一轮可并行的分工，用户无需填写参数。角色名 `role` 保持唯一，职责 `duty` 可重复，取 `planner`、`implementer` 或 `reviewer`，独立取证可不填。已核实的复用成员和用户点名的 CLI 填 `agent`，这会固定 Rex 通道。原生任务用 `via: native`。
+
+- 开发任务可传 `planning`。其中 `complex` 表示存在未决设计或复杂依赖，`ready` 表示现有计划仍有效，`requested` 表示明确要求本轮规划。均为布尔值，缺省为假。明确要求或复杂且无有效计划时，主控或成员必须有 `duty: planner`，否则本轮省掉规划员。纯评审和排障省略 `planning`。规划轮禁止写入或同时实施。脚本检查分工，不会自动新增角色、替主控判断计划质量或启动下一轮。
+- 用户偏好读取自 `~/.config/rex-collab/config.toml`，Python 3.11+。只在新选 Rex 成员时使用，按顺序选 PATH 中第一个允许的 CLI。支持 `agy`、`codex`、`claude-code`（命令名 `claude`）。本轮禁止的 CLI 写入顶层 `exclude`。若点名成员或整条偏好列表均不可用，报告缺口。不得借候补、默认值或原生任务绕过限制。需要独立评审时避开原实现者。可执行文件存在不代表已登录或有配额。
+- 无对应配置时保留原选人流程，主控核对排除项后补全 CLI。按计划结果调用 `create-team.py --member WINDOW ROLE AGENT DIR`，原生行不传。接管配置和角色排序互不授权，`check` 不重读当前偏好。
+
+例如已有用户偏好且需要规划一项迁移时，主控可用以下清单。收齐只读结果后核实计划，再以 `"planning":{"ready":true}` 和新的任务号单独安排实施。
+
+```sh
+python3 -B "$skill_dir/scripts/roster.py" plan --native <<'JSON'
+{
+  "planning":{"complex":true},
+  "lead":{"role":"coordinator","writes":[]},
+  "members":[
+    {"role":"design","via":"rex","duty":"planner","scope":"Plan the migration","check":"List dependencies, rollback and acceptance tests","writes":[]},
+    {"role":"schema","via":"native","scope":"Inspect schema consumers","check":"Cite read and write paths","writes":[]}
+  ]
+}
+JSON
+```
+
 ## 绑定和派发
 
-1. 保存 plan 返回值作为本轮清单。有基线时在 plan 前填 `baseline`。保留各行 `contract`，用于检查基线、角色、通道、范围、写入路径和验收标准是否变化。改分工需另开一轮并换票。旧清单缺失该字段时人工核对，不能补签旧回执。主控有真实 ID 时填 `lead.member`。默认保留在主控上下文。已有任务计划时可在原进度中只记必要字段，纯只读任务不落盘。不得反复运行 plan 产生新票并重发。
+1. 保存 plan 返回值作为本轮清单。有基线时在 plan 前填 `baseline`。保留各行 `contract`，用于检查基线、角色、职责、通道、范围、写入路径和验收标准是否变化。改分工需另开一轮并换票。旧清单缺失该字段时人工核对，不能补签旧回执。主控有真实 ID 时填 `lead.member`。默认保留在主控上下文。已有任务计划时可在原进度中只记必要字段，纯只读任务不落盘。不得反复运行 plan 产生新票并重发。
 2. 仅把 Rex 角色传给 create-team.py。用返回的完整 Session ID 填 `session`，Block ID 填 `member`。按角色采用 `ready.blocks[block].task`、`review.tasks[role]` 或优先采用已绑定的 `failover.task` 替换预分配号。派发前检查全队票号唯一。启动时已派发的评审不再发送。原样保留组队返回的 `failover`。其中的 `standby`、`skipped` 和旧版顶层同名字段都排除在普通成员之外。
 3. 原生角色使用宿主委派工具，在启动消息中给出清单中的 `[task]`、基线、分工、写入范围、验收条件和回报要求。禁止转派。启动即投递，以返回的真实原生 ID 填 `member`，不提供虚构的 Session 或 Block。不得用另一个外部 CLI 假扮原生工具。
 4. 向用户展示两边的成员、职责、任务号和状态。将完整 ID 留在主控清单。已发任务按原通道等待；原生看宿主回执，Rex 看原窗格。部分失败要记录已有成员，不能整组重建。来源不确定时标为待核实。

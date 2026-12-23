@@ -1,6 +1,6 @@
 ---
 name: rex-collab
-description: Coordinate Rex agents and host-native subagents. For authorized team reviews, start or reuse reviewers and dispatch before reading project files or running tests. 通过 Rex 协调 Codex Desktop、Codex CLI、Antigravity CLI (agy) 和 Claude Code (CC)。用于原生 Subagent 与 Rex Agent 混合组队、自然语言一键组队、在当前 Session 自动补齐 Pane 或 Window、跨 Session 收发、查看其他 Agent 进度、跨窗格提问与回报、任务交接、AGY 配额耗尽时被动故障转移（failover）、独立评审、讨论分歧和并行派发。普通终端操作用官方 rex。仅查看状态时不发送输入。
+description: Coordinate Rex agents and host-native subagents. For authorized team reviews, start or reuse reviewers and dispatch before reading project files or running tests. 通过 Rex 协调 Codex Desktop、Codex CLI、Antigravity CLI (agy) 和 Claude Code (CC)。用于原生 Subagent 与 Rex Agent 混合组队、按需规划、角色偏好、自然语言一键组队、在当前 Session 自动补齐 Pane 或 Window、跨 Session 收发、查看其他 Agent 进度、跨窗格提问与回报、任务交接、AGY 配额耗尽时被动故障转移（failover）、独立评审、讨论分歧和并行派发。普通终端操作用官方 rex。仅查看状态时不发送输入。
 ---
 
 # Rex 跨 Agent 协作
@@ -10,12 +10,18 @@ description: Coordinate Rex agents and host-native subagents. For authorized tea
 ## 先决定组队方式
 
 - 默认 `auto`。已有 Rex 上下文、点名 CLI、跨模型或需要可见终端的任务走 Rex。其他独立任务可用宿主原生 Subagent，前提是宿主提供工具且本轮允许委派。用户指定的渠道、人数、职责优先。只用 Rex 或全部可见时用 `rex-only`，禁止额外启动原生成员。明确要求混合时用 `hybrid`，至少一个原生和一个 Rex 执行者，缺少任一能力就说明缺口，不静默降级。
-- 主控统一列出自己、两边执行者及单列的候补。按任务号记录通道、真实成员 ID、基线、范围、写入路径、验收条件和状态。混合组队按[清单协议](references/roster.md)用 [roster.py](scripts/roster.py) 先 plan 后 check。主控也纳入写入冲突检查，依赖任务分轮做。单一 Rex 任务沿用现有快速路径，不重复建队。
+- 主控统一列出自己、两边执行者及单列的候补。按任务号记录通道、真实成员 ID、基线、范围、写入路径、验收条件和状态。混合组队按[清单协议](references/roster.md)用 [roster.py](scripts/roster.py) 先 plan 后 check。主控也纳入写入冲突检查，依赖任务分轮做。无需按偏好选人的单一 Rex 任务沿用现有快速路径，不重复建队。
 - 原生任务用宿主委派和回执工具。只把 Rex 成员交给下方 Rex 脚本。已启动时发出的任务不要重复派发。分别核实回报来源，主控独立验证后统一汇报，任何成员缺证时不得宣布全队完成。原生任务不在 AGY 接管范围内。名称与布局约定仅适用于 Rex。
+
+## 先判断是否需要规划
+
+- 谁发起谁主控。已授权组队时，主控根据任务判断阶段。用户明确要求设计或重新规划，或开发涉及未解决的架构、公共契约、迁移、复杂依赖时，先做一轮只读规划。已有适用且有效的方案时直接执行。小修复、独立评审、排障、只搭建都不默认增加规划员。只要方案就停在方案。
+- 主控可以兼任规划员。需要另选人时，依次尊重本轮指令、已核实且适合复用的成员、用户级 `[preferences]`、下表默认分工。需要按偏好选人时，包括纯 Rex 团队，先按[清单协议](references/roster.md)用 `roster.py plan`。把禁止使用的 CLI 填入 `exclude`。需要 Rex 的职责填 `via: rex` 和 `duty`，把返回的 `agent` 原样交给 `--member`。缺少偏好时按默认分工选允许的 CLI。原生通道不套用 CLI 偏好。禁止以偏好扩大授权。
+- 规划员根据实际代码交付目标与约束、方案与取舍、依赖和可并行任务、写入边界、验收及风险。主控核对基线和可执行性后按依赖分轮，复用已有计划和回执。实现者不独自验收自己的改动。规划员随后待命，只在设计假设失效、契约变化或重大分歧时重新参与。
 
 ## AGY 只读任务默认按用户配置接管
 
-组队时由 `create-team.py` 读取用户级 `~/.config/rex-collab/config.toml`。已配置的角色有持续授权，不再询问，不要求用户编任务号或选择候补。无配置默认关闭。用户本轮禁用时加 `--no-failover`。禁止主动查询配额、刷新用量或读取凭据。只搭建、查看、写入或跨仓任务不自动接管。
+组队时由 `create-team.py` 读取用户级 `~/.config/rex-collab/config.toml`。只有 `[failover]` 明确启用的角色有持续接管授权，不再询问，不要求用户编任务号或选择候补。无配置默认关闭。用户本轮禁用时加 `--no-failover`。禁止主动查询配额、刷新用量或读取凭据。只搭建、查看、写入或跨仓任务不自动接管。
 
 - 下方 AGY 双评审用原命令，自动绑定当前主控，无需额外参数。其他本地同仓只读派发，组队或复用时始终在 `--member` 命令加 `--read-only lead`（AGY 主控）或 `--read-only worker`（AGY 执行者），从 stdin 提供最小可交接摘要。仅选一个 AGY 来源。没有 AGY 不加参数。详见[接管流程](references/failover.md)。
 - 查看返回的 `failover`。当前 AGY 自己组队时只认 `active`，不得给自己补发。外部派发给 AGY 时，`armed` 后核对空输入框，使用 `[failover.task] `（替换为实际编号）作为消息前缀。候补窗格不参与评审。禁止向 `skipped` 或 `standby` 派发。若 `disabled` 按普通流程继续，单次明确授权可用手动流程。若 `inspect` 或异常则核实已有成员和已发任务，不重发。
@@ -84,10 +90,11 @@ rex capture -s "$target" -b "$target" --trim --unwrap | awk 'NF' | tail -12
 | 自然语言意图 | 默认组织形式 | 执行顺序 |
 |---|---|---|
 | 独立评审、比较方案、排障、交叉验证（review） | review 窗口，两个不同 CLI 的只读分析者 | 分别取证，主控核对分歧 |
-| 单仓开发、修复、补测试（team） | dev 窗口，Claude Code 实现，Codex 评审 | 实现交付后再评审，避免读到半成品 |
-| 多仓或多个独立交付物（project） | 按需建 design、implementation、verification 窗口。AGY 可做设计分析，每个独立写入范围一个执行者，另设独立验收 | 先对齐契约，按依赖并行，最后验收。省掉当前主控已承担的角色 |
+| 需要规划的开发或明确要求设计 | 规划员，可并行安排独立只读取证 | 先核对设计与计划，再进入已授权的实现阶段 |
+| 方案已定的单仓开发、修复、补测试（team） | dev 窗口，Claude Code 实现，Codex 评审 | 实现交付后再评审，避免读到半成品 |
+| 多仓或多个独立交付物（project） | 按需建 design、implementation、verification 窗口。按需规划，每个独立写入范围一个执行者，另设独立验收 | 先对齐契约，按依赖并行，最后验收。省掉当前主控已承担的角色 |
 
-多仓只读评审仍选 review。简单任务按需缩到一个执行者。Rex 成员默认从已安装的 agy、claude、codex 中选，优先与主控不同的 CLI。缺少指定成员时报告，不私自替换。只有组队意图而无任务时用 team 待命，不凭空发任务。
+多仓只读评审仍选 review。简单任务按需缩到一个执行者。Rex 成员默认从已安装的 agy、claude、codex 中选，同等条件优先与主控不同的 CLI，遵守用户排除项。缺少指定成员时报告，不私自替换。只有组队意图而无任务时用 team 待命，不凭空发任务。
 
 ### 先组队，再开展各自业务
 

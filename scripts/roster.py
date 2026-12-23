@@ -7,10 +7,13 @@ from pathlib import Path
 import re
 import runpy
 import secrets
+import shutil
 import sys
 
 full_id = runpy.run_path(str(Path(__file__).with_name("wait-team.py")))["full_id"]
 MODES = ("auto", "rex-only", "hybrid")
+DUTIES = ("planner", "implementer", "reviewer")
+CLI = {"agy": "agy", "claude-code": "claude", "claude": "claude", "codex": "codex"}
 
 
 def required(row, key):
@@ -58,11 +61,66 @@ def watch_row(team, watch):
     return row
 
 
+def check_planning(team):
+    rows = [team["lead"], *team["members"]]
+    for row in rows:
+        if "duty" in row and row["duty"] not in DUTIES:
+            raise ValueError("Unknown duty")
+    planners = [r for r in rows if r.get("duty") == "planner"]
+    if "planning" in team:
+        flags = team["planning"]
+        if not isinstance(flags, dict) or any(k not in ("complex", "ready", "requested")
+                                              or not isinstance(v, bool) for k, v in flags.items()):
+            raise ValueError("Expected boolean planning flags: complex, ready, requested")
+        needed = flags.get("requested", False) or (flags.get("complex", False) and not flags.get("ready"))
+        if needed != bool(planners):
+            raise ValueError("Missing planner" if needed else "No planner needed for this wave")
+    if planners and any(r["writes"] or r.get("duty") == "implementer" for r in rows):
+        raise ValueError("Complete the read-only planning wave before implementation")
+
+
+def cli_names(names):
+    if not isinstance(names, list) or any(not isinstance(n, str) or n not in CLI for n in names):
+        raise ValueError("Expected a list of supported CLI names")
+    return [CLI[n] for n in names]
+
+
+def select_agents(team):
+    excluded = set(cli_names(team.get("exclude", [])))
+    preferences = None
+    for row in team["members"]:
+        if row["via"] != "rex":
+            continue
+        if "agent" in row:
+            choices = cli_names([row["agent"]])
+        elif "duty" in row:
+            if "member" in row:
+                raise ValueError("Supply the verified agent for an existing Rex member")
+            if preferences is None:
+                settings = runpy.run_path(str(Path(__file__).with_name("settings.py")))["section"]
+                preferences = settings("preferences")
+                for duty, order in preferences.items():
+                    if duty not in DUTIES or not cli_names(order):
+                        raise ValueError(f"Invalid preference for {duty}")
+            if row["duty"] not in preferences:
+                continue
+            choices = cli_names(preferences[row["duty"]])
+        else:
+            continue
+        for name in choices:
+            if name not in excluded and shutil.which(name):
+                row["agent"] = name
+                break
+        else:
+            raise ValueError(f"No available permitted CLI for {row['role']}")
+
+
 def validate(team, *, bound=False):
     members = team["members"]
     if not isinstance(members, list) or not members:
         raise ValueError("Expected at least one assignment")
     ownership([team["lead"], *members])
+    check_planning(team)
     lead = team["lead"]
     watch = team.get("failover", {})
     reserved = {team.get("standby"), watch.get("standby"), *team.get("skipped", []),
@@ -114,6 +172,8 @@ def validate(team, *, bound=False):
 
     for member in members:
         terms = {k: member[k] for k in ("role", "via", "scope", "check", "writes")}
+        if "duty" in member:
+            terms["duty"] = member["duty"]
         terms["baseline"] = member.get("baseline")
         data = json.dumps([team.get("baseline"), terms], sort_keys=True)
         digest = hashlib.sha256(data.encode()).hexdigest()
@@ -129,6 +189,11 @@ def plan(team, native=False):
         raise ValueError("Start a new wave without previous results")
     mode = team.setdefault("mode", "auto")
     members = team["members"]
+    for member in members:
+        if "agent" in member:
+            if member.get("via", "auto") not in ("auto", "rex"):
+                raise ValueError("Explicit CLI requires Rex")
+            member["via"] = "rex"
     has_rex = any(m.get("via") == "rex" for m in members)
     for member in members:
         if member.get("via", "auto") == "auto":
@@ -141,6 +206,7 @@ def plan(team, native=False):
             raise ValueError("Native delegation unavailable or unauthorized")
         member.setdefault("task", "R" + secrets.token_hex(6))
     validate(team)
+    select_agents(team)
     return team
 
 
@@ -165,6 +231,7 @@ def takeover(team):
     watch["previous"] = {"member": watch.pop("source"), "task": old}
     watch.update(state="reported", task=ticket, source=target)
     row.update(member=target, task=ticket)
+    row.pop("agent", None)  # The old CLI does not identify the replacement.
     team["reports"] = [r for r in team.get("reports", []) if r["task"] != old]
     team.get("checks", {}).pop(old, None)
     reconcile(team)

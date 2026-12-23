@@ -54,6 +54,21 @@ The caller coordinates one roster across host-native subagents and Rex panes. **
 
 The coordinator checks write ownership before dispatch and matches each receipt to its worker and ticket before independent verification. The [roster helper](scripts/roster.py) checks those records offline. Only the host can start a native worker. AGY failover covers eligible Rex tasks only. The [roster protocol](references/roster.md) requires a new verified receipt after takeover. Repeat the status tag on the last line of a long report so the coordinator can locate it after the header scrolls away.
 
+## Planning and role preferences
+
+The caller stays in charge. Ask for a plan, or let the coordinator identify unresolved design choices and dependencies. A planner can work alongside read-only investigators. Once the coordinator verifies the plan, implementation runs in separate waves followed by independent review. Simple fixes, reviews, diagnostics and tasks with a valid plan skip planning unless requested.
+
+For example, add this optional table to `~/.config/rex-collab/config.toml` with Python 3.11+. It favors AGY for design and execution planning, Claude Code for implementation and Codex for review.
+
+```toml
+[preferences]
+planner = ["agy", "codex", "claude-code"]
+implementer = ["claude-code", "codex"]
+reviewer = ["codex", "claude-code"]
+```
+
+Your instructions and suitable existing assignments take priority. The [roster helper](references/roster.md) picks the first permitted installed CLI for each configured Rex duty. Explicit choices never silently fall back. Native delegation and passive failover have separate rules. Direct `--member` commands keep the CLI you specify.
+
 ## Layout
 
 | Object | When to use it |
