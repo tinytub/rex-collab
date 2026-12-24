@@ -144,6 +144,12 @@ python3 scripts/wait-team.py --session "$sid" --report "$a" "$task_a" --report "
 - The helper only reads Rex. It never sends input or prints terminal content. Each `observed_ms` measures time since this wait started. Read each candidate `report` in its pane. Missing hooks or different terminal formatting can require a manual check.
 - Exit code 0 indicates a prompt to check or all candidate reports found. Code 1 calls for inspection and 124 means timeout. Keep partial results and follow up only with pending members.
 
+## Durable tasks
+
+Use [task.py](scripts/task.py) for normal Rex assignments. It stores the ticket, scope, checks, allowed writes, baseline and last coordinator note in a private local registry. It submits each ticket at most once. A lost response leaves an uncertain ticket for inspection. An ACK or valid progress confirms receipt. The coordinator still verifies the final report and records acceptance before cleanup.
+
+From the original launch directory, run `python3 -B scripts/task.py list` and `python3 -B scripts/task.py resume TICKET` to inspect work without resending it. See the [task protocol](references/roster.md#任务持久化与恢复) for dispatch, checkpoints, acceptance and recovery. Native assignments and failover use their original transports.
+
 ## Release temporary agents
 
 The default is `manual`. To let the coordinator retire newly created workers after final verification, add this to `~/.config/rex-collab/config.toml` (Python 3.11+).

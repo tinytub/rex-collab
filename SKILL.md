@@ -1,6 +1,6 @@
 ---
 name: rex-collab
-description: Coordinate Rex agents and host-native subagents. For authorized team reviews, start or reuse reviewers and dispatch before reading project files or running tests. 通过 Rex 协调 Codex Desktop、Codex CLI、Antigravity CLI (agy)、OMP (omp) 和 Claude Code (CC)。用于原生 Subagent 与 Rex Agent 混合组队、按需规划、角色偏好、自然语言一键组队、在当前 Session 自动补齐 Pane 或 Window、跨 Session 收发、查看其他 Agent 进度、跨窗格提问与回报、任务交接、临时成员回收、主控中断后检查遗留 Agent、AGY 配额耗尽时被动故障转移（failover）、独立评审、讨论分歧和并行派发。普通终端操作用官方 rex。仅查看状态时不发送输入。
+description: Coordinate Rex agents and host-native subagents. For authorized team reviews, start or reuse reviewers and dispatch before reading project files or running tests. 通过 Rex 协调 Codex Desktop、Codex CLI、Antigravity CLI (agy)、OMP (omp) 和 Claude Code (CC)。用于原生 Subagent 与 Rex Agent 混合组队、按需规划、角色偏好、自然语言一键组队、在当前 Session 自动补齐 Pane 或 Window、跨 Session 收发、查看其他 Agent 进度、跨窗格提问与回报、任务 ACK、断点恢复、防重复派发、临时成员回收、主控中断后检查遗留 Agent、AGY 配额耗尽时被动故障转移（failover）、独立评审、讨论分歧和并行派发。普通终端操作用官方 rex。仅查看状态时不发送输入。
 ---
 
 # Rex 跨 Agent 协作
@@ -13,9 +13,15 @@ description: Coordinate Rex agents and host-native subagents. For authorized tea
 - 主控统一列出自己、两边执行者及单列的候补。按任务号记录通道、真实成员 ID、基线、范围、写入路径、验收条件和状态。混合组队按[清单协议](references/roster.md)用 [roster.py](scripts/roster.py) 先 plan 后 check。主控也纳入写入冲突检查，依赖任务分轮做。无需按偏好选人的单一 Rex 任务沿用现有快速路径，不重复建队。
 - 原生任务用宿主委派和回执工具。只把 Rex 成员交给下方 Rex 脚本。已启动时发出的任务不要重复派发。分别核实回报来源，主控独立验证后统一汇报，任何成员缺证时不得宣布全队完成。原生任务不在 AGY 接管范围内。名称与布局约定仅适用于 Rex。
 
+## Rex 任务派发和恢复
+
+- 继续任务、主控切换或派发结果不明时，先从原发起目录运行 `python3 -B "$skill_dir/scripts/task.py" list`，按[任务协议](references/roster.md#任务持久化与恢复)用原票 resume。不要重建团队、换票重发或根据窗格内容推断授权。
+- 普通任务统一用 `task.py send`，stdin 传一条绑定后的分工摘要。不得用裸 send 绕过防重或向忙碌成员派发。快速评审已随启动派发，只 resume。原生任务和自动接管继续使用各自的通道。
+- 用 `task.py resume 票号 --timeout 90` 等待并记录 ACK、进度和候选回报。多成员可并行等待。用 wait-team 汇总后也要逐票 resume。切换主控或阶段前用 checkpoint 记下已核实成果、待决问题和下一步。验收后用 accept 保存简短依据，再按策略回收。ACK、reported 和超时均不能代替验收。
+
 ## 成员生命周期
 
-只组队待命或明确常驻时给建队命令加 `--keep`。所有路径（含快速评审）保存返回的 `lifecycle`。按[回收协议](references/lifecycle.md)处理绑定、保留和恢复。新票未登记时在派发前 bind。看到 previous 时只提示同项目的遗留团队，必要时 recover 核实，禁止按空闲时间或主控消失直接关闭。
+只组队待命或明确常驻时给建队命令加 `--keep`。所有路径（含快速评审）保存返回的 `lifecycle`。按[回收协议](references/lifecycle.md)处理绑定、保留和恢复。普通任务由派发脚本绑定新票。看到 previous 时只提示同项目的遗留团队，必要时 recover 核实，禁止按空闲时间或主控消失直接关闭。
 
 **主控在最终回复前执行收尾**。先验收并保留证据，只处理本团队新建、已验收且无后续职责的临时成员。默认 manual 仅按用户明确要求退出。on-completion 和 on-stage 在整体任务验收后调用 `release-team.py complete`，on-stage 还在阶段结束时调用 stage。已复用成员、主控、待命或仍需修复复核的成员保留。候补只按协议处理。报告已关闭、保留、延后和不确定项。异常时不强杀、不重发。原生成员只用宿主提供的退出能力。
 
@@ -60,7 +66,7 @@ python3 "$skill_dir/scripts/create-team.py" --session current --review-base main
 已有明确的范围、成员和分工，或可由下表唯一确定时，直接执行以下顺序。只读评审也适用。遵守宿主的计划模式和审批。身份、授权、范围或写入依赖不明确时，先解决对应问题。
 
 1. **先启动**。加载官方指南，核对仓库、分支、工作区状态和目标会话。常规组队用下文的 `--member … --wait-ready 15`。脚本已检查当前 Block、已有角色和潜在重复成员。身份和布局已明确时无需另跑 whoami、ls 和 inspect。冲突、外部候选或布局不明时按下文检查。派发前不读业务源码、不跑测试、不逐条查帮助。遵守宿主的沙箱与审批，拒绝后不换路径重试。
-2. **就绪一个，派发一个**。按 `ready.blocks` 分别处理。对 `check_input` 重新核对目标进程、目录和当前屏幕，确认是空输入框后各用一次 `send --submit`。只组队就停在就绪检查。仅对 `pending` 成员继续等待，禁止自动发送或代批。
+2. **就绪一个，派发一个**。按 `ready.blocks` 分别处理。对 `check_input` 重新核对目标进程、目录和当前屏幕，确认是空输入框后各用一次 `task.py send`。只组队就停在就绪检查。仅对 `pending` 成员继续等待，禁止自动发送或代批。
 3. **并行验收**。独立只读任务派发后立即检查契约、diff 和测试，等待其他成员时先做互不影响的工作。长任务原窗格回报用下文 `wait-team.py --report --follow`，不安排固定长定时器。收齐后仅复核分歧和基线变化，证据未变不重复跑测试。涉及写操作时仍按依赖顺序执行。
 
 ## 主控与命名
@@ -183,7 +189,7 @@ python3 "$skill_dir/scripts/wait-team.py" --session "$sid" --report "$a" "$task_
 
 每项任务用本轮新标识，复用窗格时也不重复。传递用户给出的基线、已知契约或材料、只读限制和输出要求（包括语言和隐私限制）。验证命令和参数原样保留。注明谁运行验证，避免重复探索或生成文件。未知项不猜，独立评审不附主控或同伴的结论。禁止传递凭据。
 
-长任务要求发现首个确定问题就先报，无发现时争取约三分钟首次回报，随后在重要进展或约三分钟时更新。独立一行以 `[R17 PROGRESS] 1 证据和剩余范围` 开头，使用实际票号，序号从 1 递增，继续原任务。短任务可直接结束。中间回报不计入最终 reports。执行失败用 `[R17 FAILED] 原因`，主控按受阻处理并保留证据。独立评审不向同伴转发中间结论。
+执行者按派发要求单独回复带票号的 ACK 并继续工作。长任务要求发现首个确定问题就先报，无发现时争取约三分钟首次回报，随后在重要进展或约三分钟时更新。独立一行以 `[R17 PROGRESS] 1 证据和剩余范围` 开头，使用实际票号，序号从 1 递增，继续原任务。短任务可直接结束。中间回报不计入最终 reports。执行失败用 `[R17 FAILED] 原因`，主控按受阻处理并保留证据。独立评审不向同伴转发中间结论。
 
 只需原窗格回复时，发送自包含的任务，不要求执行者加载协作 Skill 或操作 Rex。替换示例中的任务号、会话、范围和验证方式。使用等待脚本时要求回复以方括号包住任务号、空格和 DONE 或 BLOCKED，后接简短结论。长报告末行单独重复同一方括号标记，方便首行滚出屏幕后定位。分行结论和末行标记都只算候选回报，必须读回正文。派发文字不要单独一行写完整回执。
 
@@ -191,7 +197,7 @@ python3 "$skill_dir/scripts/wait-team.py" --session "$sid" --report "$a" "$task_
 
 > [R18] 请使用 rex-collab。你是执行者，保留会话 demo-api 名称和布局，不改名、不转派。回复地址为 <主控完整 Block ID>。核对指定字段缺省时的实际行为。回信时以该完整 ID 同时指定 -s 和 -b。完成、受阻或需确认时，带上 R18、你的完整 Block ID 和证据，按安全检查向该地址回报一次。无法安全回发时把结果留在本窗格。
 
-每次向已有输入框发送或回复前重新核对目标进程与当前屏幕，确认是预期 Agent 的空输入框且可接收。禁止投给自己、shell、编辑器、正在执行的 Agent、带草稿的输入框或授权界面。状态记录可能过期，缺失不代表空闲。无法确认时保留消息并说明原因。确认后用一次提交，避免拆开发送正文与回车。
+下列裸 send 仅用于已授权的普通联系或回信，不能用来派任务。每次向已有输入框发送或回复前重新核对目标进程与当前屏幕，确认是预期 Agent 的空输入框且可接收。禁止投给自己、shell、编辑器、正在执行的 Agent、带草稿的输入框或授权界面。状态记录可能过期，缺失不代表空闲。无法确认时保留消息并说明原因。确认后用一次提交，避免拆开发送正文与回车。
 
 ```sh
 printf '%s' "$message" | rex send --submit -s "$target" -b "$target"

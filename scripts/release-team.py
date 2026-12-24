@@ -29,22 +29,30 @@ def policy():
     return value
 
 
+def load_records(name):
+    path = ROOT / name
+    rows = json.loads(path.read_text()) if path.exists() else {}
+    require(isinstance(rows, dict), "Invalid local registry")
+
+    def save():
+        tmp = path.with_suffix(".new")
+        tmp.write_text(json.dumps(rows))
+        tmp.replace(path)
+
+    return rows, save
+
+
 @contextmanager
 def registry():
     ROOT.parent.mkdir(parents=True, exist_ok=True)
     fail["private_root"](ROOT)
     with (ROOT / "lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        path = ROOT / "members.json"
-        rows = json.loads(path.read_text()) if path.exists() else {}
-        require(isinstance(rows, dict), "Invalid lifecycle registry")
+        yield load_records("members.json")
 
-        def save():
-            tmp = path.with_suffix(".new")
-            tmp.write_text(json.dumps(rows))
-            tmp.replace(path)
 
-        yield rows, save
+def open_tasks(tasks):
+    return (r for r in tasks.values() if r["state"] not in ("accepted", "resolved"))
 
 
 def summary(rows):
@@ -98,7 +106,7 @@ class Setup:
         sid = result["session_id"]
         owned = {}
         for role, bid in result["blocks"].items():
-            if self.keep or bid not in result["added"]:
+            if (self.keep and "review" not in result) or bid not in result["added"]:
                 continue
             spec = specs[role]
             task = result.get("review", {}).get("tasks", {}).get(role)
@@ -131,6 +139,17 @@ class Setup:
                 if rows.get(bid, {}).get("team") == self.team:
                     rows[bid].update(item)
             save()
+            if "review" in result:
+                # Review prompts were submitted as startup arguments. Never send them again.
+                tasks, commit = load_records("tasks.json")
+                for role, ticket in result["review"]["tasks"].items():
+                    bid = result["blocks"][role]
+                    require(ticket not in tasks, "Duplicate review ticket")
+                    tasks[ticket] = dict(owned[bid], member=bid, team=self.team, session=sid,
+                                         project=os.getcwd(), endpoint=self.endpoint, created=int(time.time()),
+                                         baseline=result["review"]["base"], scope="Independent Git diff review",
+                                         check="Verdict and evidence", writes=[], state="submitted", delivery="startup")
+                commit()
             current = {b: r for b, r in rows.items() if r["team"] == self.team}
             result["lifecycle"] = dict(team=self.team, cleanup=self.cleanup, members=summary(current),
                                        previous=[r for r in self.previous if r["block"] in rows])
@@ -182,7 +201,7 @@ def pinned_process(deadline, row, bid):
     return proc
 
 
-def verify(deadline, row, bid, task):
+def verify(deadline, row, bid, task, *, dispatch=False):
     sid = row["session"]
     proc = pinned_process(deadline, row, bid)
     records = json.loads(read(deadline, "block", "call", "-s", sid, "-b", bid, "program_status"))["records"]
@@ -190,7 +209,10 @@ def verify(deadline, row, bid, task):
     record = records[0]
     owner = record["owner"]
     require(owner["pid"] == proc["pid"] and owner["name"] == proc["name"], "Stale status")
-    require(record["state"] == ("done" if task else "idle"), "Not ready for release")
+    if dispatch:
+        require(record["state"] in ("idle", "done"), "Worker not ready")
+    else:
+        require(record["state"] == ("done" if task else "idle"), "Not ready for release")
     lines = fail["screen"](deadline, sid, bid)
     if "standby_pin" in row:
         events = Path(row["events"]).read_text().splitlines()
@@ -221,12 +243,19 @@ def release(row, bid, task, action, save):
     if action == "recover":
         pinned_process(deadline, row, bid)
         return "present"
+    tasks, _ = load_records("tasks.json")
+    active = [r for r in open_tasks(tasks) if r["member"] == bid]
     if action == "bind":
+        require(not active and task not in tasks, "Inspect existing task before binding")
         require("standby_pin" not in row, "Cannot bind standby")
         pinned_process(deadline, row, bid)
         row["task"] = task
         save()
         return "bound"
+    require(not active, "Review outstanding task before release")
+    if task in tasks:
+        require(tasks[task]["member"] == bid and tasks[task]["state"] == "accepted",
+                "Task has not been accepted")
     check_policy(row, action)
     require((task and task == row["task"]) or (not task and ("standby_pin" in row or action == "manual")),
             "Expected the accepted task or an unused standby")

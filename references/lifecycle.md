@@ -6,12 +6,12 @@
 
 - 只搭建待命或整队常驻时，建队命令加 `--keep`。需要单独保留的成员用下方 `keep`。保留动作撤销登记，不发送输入。
 - 保存每次建队结果的 `lifecycle.team`、`cleanup` 和 `members`。只处理当前团队的 `owned`，并核对 `added`。主控、借来的成员、未登记的成员都保留。重新运行建队脚本复用同一 Block 会撤销旧团队的回收权限。原团队继续派发时直接沿用成员，避免重新建队。
-- `--review-base` 和 `--wait-ready` 返回的票号已绑定时直接使用。其他路径和后续轮次在派发前用 `bind` 绑定实际新票。只给已确认由本次团队独占的普通执行者换票，不得事后根据屏幕猜票或覆盖其他任务。绑定失败先核实，不得向已退出成员派发。
+- `--review-base` 和 `--wait-ready` 返回的票号已绑定时直接使用。普通任务通过[任务协议](roster.md#任务持久化与恢复)派发时自动绑定。仅未派发的旧流程使用 `bind`。只给已确认由本次团队独占的普通执行者换票，不得事后根据屏幕猜票或覆盖其他任务。绑定失败先核实，不得向已退出成员派发。
 - 用户配置在 `~/.config/rex-collab/config.toml` 的 `[lifecycle]` 下。默认 `cleanup = "manual"`。自动回收必须同时满足建队时和当前策略。用户本轮要求保留优先。
 
 ## 何时退出
 
-1. 主控先读回并保留必要证据，独立验收。混合清单用 `roster.py check` 核对 accepted，评审核对 drift。阶段只处理已验收且无后续职责的成员。实现者等修复和复核结束，规划员等关键设计疑问解决，评审员等分歧和增量复核结束。未验收、写入未核实、待返工、用户还要查看原窗格时保留。
+1. 主控先读回并保留必要证据，独立验收。已登记的任务（含启动评审）用 task.py resume 核查并 accept 后才能回收。混合清单用 `roster.py check` 核对 accepted，评审核对 drift。阶段只处理已验收且无后续职责的成员。实现者等修复和复核结束，规划员等关键设计疑问解决，评审员等分歧和增量复核结束。未验收、写入未核实、待返工、用户还要查看原窗格时保留。
 2. `on-stage` 在阶段结束调用 stage。它和 `on-completion` 都在整个任务验收后、最终回复前调用 complete。按团队分别传入已验收的完整 Block ID 和最后一张票。默认 manual 只在用户明确要求退出时调用 manual。单独的 DONE、idle、超时、主控消失均不授权退出。
 3. 对本次新建的候补，仅在整个任务结束时用 complete 的 `--block`。仅未接管、启动指纹不变且监控明确记录 no_handoff 才能退出。监控仍占锁时返回 deferred，由原 watcher 结束后核验。已接管、跳过、监控异常或无法确认的候补保留。不得用 manual 绕过监控。
 4. 脚本仅在身份、进程、状态、票号和空输入框通过复查后向指定 Block 提交一次 `/exit`。只把 closed 计为本次回收。absent 表示原目标已不在登记位置，untracked 表示没有回收权限，deferred 表示尚未确认。逐个报告保留和待检查原因。禁止盲重发、代批、强杀、关闭整个 Window 或 Session。
@@ -29,7 +29,7 @@ python3 -B "$release" manual "$team" --task "$block" "$ticket"
 
 ## 主控中断或异常退出
 
-私有登记在 `~/.local/state/rex-collab/members.json`，仅保存本地归属、路径、进程和任务元数据，不保存正文。下次组队的 `lifecycle.previous` 提示同一服务和发起目录内仍有登记的其他团队，可能仍在工作。跨目录恢复用 list。先按任务和完整 ID 选定目标。
+先用 task.py list 和 resume 恢复任务，再核对成员。私有登记在 `~/.local/state/rex-collab/members.json`，仅保存本地归属、路径、进程和任务元数据，不保存正文。下次组队的 `lifecycle.previous` 提示同一服务和发起目录内仍有登记的其他团队，可能仍在工作。跨目录恢复用 list。先按任务和完整 ID 选定目标。
 
 ```sh
 python3 -B "$skill_dir/scripts/release-team.py" list

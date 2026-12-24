@@ -27,7 +27,7 @@ def read_rex(deadline, *args):
     ).stdout
 
 
-def observe(session, block, task, deadline, expected=None, *, follow=False, on_repeat=None):
+def observe(session, block, task, deadline, expected=None, *, follow=False, on_repeat=None, on_ack=None):
     target = ("-s", session, "-b", block)
     records = json.loads(read_rex(deadline, "block", "call", *target, "program_status"))
     records = records.get("records") or []
@@ -48,7 +48,9 @@ def observe(session, block, task, deadline, expected=None, *, follow=False, on_r
     app = current[0]["app"]
     if app == "omp" and proc.get("name") != "omp":
         return "inspect"
-    if expected is not None and (app, proc.get("cwd")) != expected:
+    if expected is not None and (app, proc.get("cwd")) != expected[:2]:
+        return "inspect"
+    if expected and len(expected) == 3 and proc["pid"] != expected[2]:
         return "inspect"
     # Claude Code can publish a second record for a background job under the same PID.
     states = {r["state"] for r in current}
@@ -58,6 +60,9 @@ def observe(session, block, task, deadline, expected=None, *, follow=False, on_r
         return "failed" if follow else "inspect"
     if not states <= {"working", "idle", "done"}:
         return "inspect"
+    if task and on_ack and states <= {"working", "done"} and any(not r.get("id") for r in current):
+        if acknowledged(tail, task, app):
+            on_ack()
     if "working" in states:
         if not follow:
             return "pending"
@@ -152,6 +157,19 @@ def repeated_work(tail, task, app):
     return next((kind for (kind, _), count in seen.items() if count >= 3), None)
 
 
+def acknowledged(tail, task, app):
+    marker = f"[{task} ACK]"
+    if app == "omp":
+        return marker in omp_turn(tail, task)
+    bullets = "⏺•●▸" if app == "antigravity" else "⏺•●"
+    after_thought = False
+    for line in lines(tail, turn_start(tail)):
+        if (line[:1] in bullets and line[1:].strip() == marker) or (after_thought and line == marker):
+            return True
+        after_thought = app == "antigravity" and line.startswith("▸ Thought for ")
+    return False
+
+
 def progress(tail, task, app):
     # Require an assistant header and a monotonically increasing checkpoint number.
     marker = re.compile(r"^([⏺•●▸])\s+\[" + re.escape(task) + r" PROGRESS\]\s+([1-9]\d{0,5})\s+\S")
@@ -169,7 +187,7 @@ def progress(tail, task, app):
 
 def receipt(tail, task, app, *, follow=False):
     body = []
-    assistant = False
+    assistant = ack_block = False
     marker = re.compile(r"\[" + re.escape(task) + r" (DONE|BLOCKED|FAILED)\](?:\s+(.+))?")
     start = turn_start(tail)
     for line in lines(tail, start):
@@ -179,8 +197,11 @@ def receipt(tail, task, app, *, follow=False):
             assistant = True
         if bullet:
             assistant = True
-        match = marker.fullmatch(line[bullet.end():] if bullet else line)
-        body.append((match, bool(bullet) or (app == "antigravity" and assistant)))
+            line = line[bullet.end():]
+            # Evidence may appear between ACK and DONE in one assistant response.
+            ack_block = line == f"[{task} ACK]"
+        header = bool(bullet) or ack_block or (app == "antigravity" and assistant)
+        body.append((marker.fullmatch(line), header))
     for i in reversed(range(len(body))):
         match, header = body[i]
         if not match:
@@ -195,7 +216,7 @@ def receipt(tail, task, app, *, follow=False):
     return "pending"
 
 
-def wait(session, targets, timeout, *, expected=None, emit=None, stall=180):
+def wait(session, targets, timeout, *, expected=None, emit=None, stall=180, on_ack=None):
     start = time.monotonic()
     deadline = start + timeout
     results = {block: {"state": "pending"} for block in targets}
@@ -214,7 +235,8 @@ def wait(session, targets, timeout, *, expected=None, emit=None, stall=180):
             hints = []
             try:
                 state = observe(session, block, task, deadline, expected[block] if expected else None,
-                                follow=follow, on_repeat=hints.append if follow else None)
+                                follow=follow, on_repeat=hints.append if follow else None,
+                                on_ack=(lambda: on_ack(block, task)) if on_ack else None)
             except (TimeoutError, subprocess.TimeoutExpired):
                 return "timeout", results
             except (subprocess.CalledProcessError, OSError, ValueError, TypeError, KeyError):

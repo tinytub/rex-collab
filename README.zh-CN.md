@@ -144,6 +144,12 @@ python3 scripts/wait-team.py --session "$sid" --report "$a" "$task_a" --report "
 - 脚本只读 Rex，不发送任务，不打印终端内容。`observed_ms` 从本次等待开始计算。`report` 是候选回报，主控仍要读回原文。缺少 hooks 或终端格式不同可能需要人工核对。
 - 退出码 0 表示发现可检查的输入框或收齐候选回报，1 表示需要检查，124 表示超时。保留已回报者的状态，只跟进待处理成员。
 
+## 任务派发与断点恢复
+
+普通 Rex 任务通过 [task.py](scripts/task.py) 派发。原票至多提交一次。发送结果不明时保留记录，禁止自动重发。ACK 或有效进度确认接收，最终回报经主控验收后才能回收。任务摘要、基线、写入范围和最近的交接备注保存在本机私有目录。
+
+主控中断后，从原发起目录运行 `python3 -B scripts/task.py list`，再用 `python3 -B scripts/task.py resume 票号` 核对现场。恢复不发送输入。详见[任务协议](references/roster.md#任务持久化与恢复)。原生任务和故障转移使用各自原有通道。
+
 ## 临时成员回收
 
 默认 `manual`，用户明确要求才退出。要让主控在任务验收后回收本次新建的临时成员，在用户级 `~/.config/rex-collab/config.toml` 添加以下配置（Python 3.11+）。

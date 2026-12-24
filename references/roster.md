@@ -47,11 +47,40 @@ JSON
 
 ## 绑定和派发
 
-1. 保存 plan 返回值作为本轮清单。有基线时在 plan 前填 `baseline`。保留各行 `contract`，用于检查基线、角色、职责、通道、范围、写入路径和验收标准是否变化。改分工需另开一轮并换票。旧清单缺失该字段时人工核对，不能补签旧回执。主控有真实 ID 时填 `lead.member`。默认保留在主控上下文。已有任务计划时可在原进度中只记必要字段，纯只读任务不落盘。不得反复运行 plan 产生新票并重发。
+1. 保存 plan 返回值作为本轮清单。有基线时在 plan 前填 `baseline`。保留各行 `contract`，用于检查基线、角色、职责、通道、范围、写入路径和验收标准是否变化。改分工需另开一轮并换票。旧清单缺失该字段时人工核对，不能补签旧回执。主控有真实 ID 时填 `lead.member`。默认保留在主控上下文。已有任务计划时可在原进度中只记必要字段，只读任务不在项目写计划文件。不得反复运行 plan 产生新票并重发。
 2. 仅把 Rex 角色传给 create-team.py。用返回的完整 Session ID 填 `session`，Block ID 填 `member`。按角色采用 `ready.blocks[block].task`、`review.tasks[role]` 或优先采用已绑定的 `failover.task` 替换预分配号。派发前检查全队票号唯一。启动时已派发的评审不再发送。原样保留组队返回的 `failover`。其中的 `standby`、`skipped` 和旧版顶层同名字段都排除在普通成员之外。
 3. 原生角色使用宿主委派工具，在启动消息中给出清单中的 `[task]`、基线、分工、写入范围、验收条件和回报要求。禁止转派。启动即投递，以返回的真实原生 ID 填 `member`，不提供虚构的 Session 或 Block。不得用另一个外部 CLI 假扮原生工具。
 4. 向用户展示两边的成员、职责、任务号和状态。将完整 ID 留在主控清单。已发任务按原通道等待；原生看宿主回执，Rex 看原窗格。部分失败要记录已有成员，不能整组重建。来源不确定时标为待核实。
 5. 一个原生失败不能触发 AGY 故障转移。为受监控的只读角色填好 `via`（rex）、`session`、`member`、`task`，主控用 `lead` 行。核实监控日志及候补回报后，把完整的 `reported` 事件放入顶层 `handoff`，将清单从 stdin 交给 `python3 -B "$skill_dir/scripts/roster.py" takeover`。以返回清单继续验收。它核对原任务、角色、会话和双方 ID，仅释放对应候补，保留 `failover.previous` 及新票，停用原窗格和旧票。新票必须重新提供回执和核实依据，主控接管也一样。Rex 替补看不到原生回执时必须说明缺口，不得认定全队已验收。
+
+## 任务持久化与恢复
+
+从建队时的发起目录执行。只投递用户已授权的 Rex 任务。先核对成员、目录、输入框和写入边界。取一行 Rex 分工，补上 `team`（建队返回的 `lifecycle.team`）、完整 Session ID、Block ID 和本轮票号。`role` 用实际 Block 标签。只有在成员尚未就绪、未拿到票号时才另用 `wait-team.py --ready`。已有票沿用原号。以下变量分别来自已核实的组队结果和就绪回执。
+
+```sh
+task_cli="$skill_dir/scripts/task.py"
+python3 -B "$task_cli" send <<JSON
+{"team":"$team","session":"$sid","member":"$block","role":"reviewer","agent":"claude","task":"$ticket","scope":"Review the API diff","check":"Cite evidence for each finding","writes":[],"baseline":"main"}
+JSON
+```
+
+- `scope`、`check`、可选的 `baseline` 写最小可交接摘要。写入路径沿用清单，跨仓用绝对路径。额外指令、原文材料、语言和验证命令等放可选 `context`，只发送，不存正文。含特殊字符时用 JSON 序列化，禁止拼接未转义输入。不要放凭据或把标准答案发给评审员。
+- 借用或常驻成员需显式传 `"borrowed":true`、已核对的前台 `pid` 和 `agent`，从该成员工作目录发起。不会取得回收权限。未登记、已有草稿、身份不明或不支持的输入框均停下核实。候补、跳过成员、主控和已派发的启动评审不得再次派发。
+- 同票同目标同内容重复请求返回 `duplicate:true`，同票换人或修改内容会拒绝。未结清的成员和写入范围不能凭换票重派。发送前先写 `uncertain`，成功后改为 `submitted`。未收到成功响应也可能已经投递，禁止盲重试。
+- 执行者先单独输出 `[R17 ACK]`（用实际票号），继续任务。显式 ACK 或本票有效进度、最终回执可确认接收。没有观察到 ACK 时不推断未接收。回报只算候选，核实原文、证据、评审基线和清单后才验收。以下为独立操作示例。
+
+```sh
+python3 -B "$task_cli" list
+python3 -B "$task_cli" list --team "$team"
+python3 -B "$task_cli" resume "$ticket"
+python3 -B "$task_cli" resume "$ticket" --timeout 90
+printf '%s' "$handoff" | python3 -B "$task_cli" checkpoint "$ticket"
+printf '%s' "$evidence" | python3 -B "$task_cli" accept "$ticket"
+```
+
+- `list` 列出发起目录未结任务，加 `--team` 包括该队终态。新主控先核实目标、旧主控状态和实际工作区，再按原票 resume。不带超时时观察一次，带超时时流式等待。观察不发送输入，`live` 表示现场，`state` 表示持久记录。现场无法确认时保留记录，人工核实。历史 ACK 和回报不可当作当前活跃证明。
+- `checkpoint` 保存最近一条交接备注，可引用已有计划、交付路径、测试结果和下一步。`accept` 需要已回报和非空验收依据。放弃、接管或失败任务只有在核实原执行者停止、修改归属和用户授权后，才用 `printf '%s' "$reason" | python3 -B "$task_cli" resolve "$ticket"` 结清。它不停止进程、不授权重做，也不算成功。
+- 私有 `~/.local/state/rex-collab/tasks.json` 独立于回收记录，保留终态用于防重。只保护同一台机器、同一用户和该入口的原票。不要清空记录、依赖聊天记忆发新票或同时运行两个主控。原生回执、故障转移新票仍按原协议核实。启动评审成功建队后自动登记，启动途中中断先检查实际布局和原票。
 
 ## 评审协议
 

@@ -24,7 +24,7 @@ TICKET = ("--task", BID, "R1")
 SCREEN = "❯ [R1] work\n⏺ [R1 DONE] validated\n────\n❯\n────\nstatus"
 
 
-class LifecycleTests(unittest.TestCase):
+class RexFixture(unittest.TestCase):
     def setUp(self):
         home = Path(self.enterContext(TemporaryDirectory()))
         self.enterContext(patch.object(Path, "home", return_value=home))
@@ -94,6 +94,8 @@ class LifecycleTests(unittest.TestCase):
             self.assertEqual(life.main(), code)
         return json.loads(out.getvalue())
 
+
+class LifecycleTests(RexFixture):
     def test_create_integration_and_reuse_revokes_first_team(self):
         self.mode()
         who = dict(endpoint=self.endpoint, block_id=OLD)

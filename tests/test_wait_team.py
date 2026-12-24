@@ -96,6 +96,20 @@ class WaitTests(unittest.TestCase):
         self.assertEqual(self.sample(report), "pending")
         self.assertEqual(self.sample(report, "working", app="antigravity"), "pending")
 
+    def test_agy_ack_after_thought_is_scoped_to_current_turn(self):
+        echo = ["> [R42] start with", "[R42 ACK]"]
+        reply = echo + ["▸ Thought for 8s, 1.0k tokens", "[R42 ACK]", "[R42 DONE] verified"]
+        self.assertTrue(team.acknowledged(reply, "R42", "antigravity"))
+        self.assertFalse(team.acknowledged(reply, "R42", "codex"))
+        for lines in (echo, reply + ["> another request"], reply[:-2] + ["[R4 ACK]"]):
+            self.assertFalse(team.acknowledged(lines, "R42", "antigravity"))
+
+    def test_evidence_between_ack_and_done_stays_in_the_same_response(self):
+        reply = "⏺ [R42 ACK]\n283 + 491 = 774\n[R42 DONE] verified\n[R42 DONE]\n✻ Worked for 2s"
+        self.assertEqual(self.sample(reply, app="claude-code"), "report")
+        for change in ("⏺ [R41 ACK]", "⏺ [R42 ACK]\n⏺ Run tests", "⏺ [R42 ACK]\n❯ other turn"):
+            self.assertEqual(self.sample(reply.replace("⏺ [R42 ACK]", change), app="claude-code"), "pending")
+
     def test_claude_split_header_and_long_footer(self):
         def sample(text):
             return self.sample(text, app="claude-code")
