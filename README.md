@@ -28,6 +28,25 @@ npx skills add tinytub/rex-collab -g -a codex claude-code antigravity-cli -y
 
 Open a fresh conversation and ask “Use rex-collab to list my Rex teams. Check status only, without sending anything.” If Rex is unavailable, check `command -v rex` and `rex --autostart=false ls` in the coordinator’s environment.
 
+## Read-only task board
+
+Run `python3 -B scripts/board.py` for open Rex tickets across local projects. Add `--history` to include closed tickets, `--json` for a machine-readable snapshot, or `--watch` for the interactive board. Native subagents and unregistered handoffs are outside this view.
+
+To enable the floating board, add this to Rex's `init.lua` with your installed skill directory, then run `rex config check` and `rex config reload`.
+
+```lua
+local root = os.getenv("HOME") .. "/.agents/skills/rex-collab"
+dofile(root .. "/integrations/board.lua")(root)
+```
+
+Press Ctrl+A then B to toggle. Use Up/Down to select a branch across groups, Left/Right to fold or open it, Space for details (PgUp/PgDn to page), Tab for the current launch directory, H for history, R to refresh and Q to quit. Enter verifies an open ticket's original process and focuses its pane. Switching sessions needs a connected client that permits Remote Control.
+
+In the tree, each run shows the goal, agent branches, recent progress and final summary. Accepted branches fold after two seconds. Manually expanded branches stay open. Finished runs stay visible for five minutes, then remain in history. Older tickets group by project and team. The text and JSON snapshots retain their original ticket filters.
+
+The tree shows only the first line of verification evidence. Press Space for details. If this installation’s board is the last block in a dedicated session, cleanup stays pending. Quit the board with Q, then follow the [recovery steps](references/lifecycle.md) to close the empty session.
+
+The board checks local files for changes every 0.5 seconds and probes Rex metadata every 10 seconds with up to four concurrent probes. A pane marked `done` may still need a report check. Only `accepted` means verified. `resolved` closes a ticket without acceptance. The board never captures terminal text, writes receipts or sends input. Scopes, paths and display captions may contain private project data. Only explicitly marked progress captions are stored by the coordinator. See the [run protocol](references/roster.md#run-lifecycle).
+
 ## Try it
 
 Use `$rex-collab` in Codex, `/rex-collab` in clients that expose slash commands, or just ask for rex-collab by name.

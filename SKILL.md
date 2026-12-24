@@ -7,6 +7,12 @@ description: Coordinate Rex agents and host-native subagents. For authorized tea
 
 先按用户要求区分观察、联系、委派和验收。用户只要求查看时，仅读取指定范围内的信息。仅在用户授权联系或协作的范围内投递消息。“组个团队”“开一组 Agent”等请求已授权按需启动成员。只问能否组队、查看进度或请求方案时不创建。工具可用性不扩大授权。
 
+## 只读任务看板
+
+用户要求查看全局任务看板时，用 `python3 -B "$skill_dir/scripts/board.py" --json` 获取本机已登记 Rex 任务，按要求加 `--history`。只汇报授权范围。区分票据 `state` 和现场 `live`，不要用 `done` 推断已验收。交互入口和快捷键见[说明](README.zh-CN.md#只读任务看板)。
+
+已授权的多成员 Rex 协作按[协作记录协议](references/roster.md#run-lifecycle)使用同一 run_id。主控用 task.py run 登记简短目标和阶段，普通 send 携带 run_id，启动评审保留原票并用 --attach 关联。及时并行 resume 各票，按实际进展记录。验收依据首行写可展示的简短结论，全部结清后用 done 和 --summary 总结。仅查看时不创建或更新记录。
+
 ## 先决定组队方式
 
 - 默认 `auto`。已有 Rex 上下文、点名 CLI、跨模型或需要可见终端的任务走 Rex。其他独立任务可用宿主原生 Subagent，前提是宿主提供工具且本轮允许委派。用户指定的渠道、人数、职责优先。只用 Rex 或全部可见时用 `rex-only`，禁止额外启动原生成员。明确要求混合时用 `hybrid`，至少一个原生和一个 Rex 执行者，缺少任一能力就说明缺口，不静默降级。

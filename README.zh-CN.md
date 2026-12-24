@@ -85,6 +85,25 @@ reviewer = ["codex", "claude-code"]
 
 本轮指令和合适的已有分工优先。[清单助手](references/roster.md)为每个配置了偏好的 Rex 职责按顺序选择允许且已安装的 CLI。点名成员不可用时不会自行替换。原生委派和被动接管仍各自遵循授权规则。手工使用 `--member` 时沿用指定的 CLI。
 
+## 只读任务看板
+
+在 Skill 目录运行 `python3 -B scripts/board.py` 查看本机各项目未结的 Rex 票。加 `--history` 包含已结票，`--json` 输出结构化快照，`--watch` 打开交互看板。原生子任务和未登记的接管票不在统计范围内。
+
+要启用浮层，在 Rex 的 `init.lua` 加入以下内容，路径按实际安装位置填写。运行 `rex config check` 通过后执行 `rex config reload`。
+
+```lua
+local root = os.getenv("HOME") .. "/.agents/skills/rex-collab"
+dofile(root .. "/integrations/board.lua")(root)
+```
+
+按 Ctrl+A 再按 B 开关浮层。上下键跨组选择分支，左右键收起或展开，空格看详情，PgUp/PgDn 翻页，Tab 在当前发起目录与全部项目间切换，H 显示历史，R 刷新，Q 退出。Enter 重新核对未结票的原进程后跳转。跨会话跳转需要已连接的客户端允许 Remote Control。
+
+树形视图按一次协作展示目标、成员、最近进度与最终结论。验收约两秒后自动收起步骤，手动展开的分支保持展开。完成后保留五分钟，之后可按 H 查看历史。旧票按项目和团队分组。文本与 JSON 快照仍沿用原有的逐票过滤规则。
+
+树形摘要只展示验收依据首行，空格查看详情。临时 Session 只剩当前安装的看板浮层时，回收结果为 `pending`。按 Q 退出看板后，按[恢复流程](references/lifecycle.md)核对并关闭空 Session。
+
+看板每 0.5 秒检查登记文件变化，每 10 秒查询 Rex 元数据，最多 4 路并发。现场 `done` 仍可能需要核对回执，`reported` 表示待验收，`accepted` 表示已验收，`resolved` 仅表示结清。看板不抓取终端正文，不写回执，不发送输入。主控只留显式标记的进度摘要。任务范围、路径与摘要可能包含项目私有信息。详见[协作记录协议](references/roster.md#run-lifecycle)。
+
 ## 什么时候分屏，什么时候开标签页
 
 | Rex 对象 | 适用场景 |
