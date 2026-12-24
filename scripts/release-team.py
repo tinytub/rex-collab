@@ -146,6 +146,11 @@ def present(deadline, row, bid):
             return False
         raise
     require(view["session_id"] == sid, "Session changed")
+    # Rex omits windows after the last pane exits. Confirm the session is empty.
+    if "windows" not in view:
+        listing = json.loads(read(deadline, "block", "ls", "-s", sid, "--json"))
+        require(listing["blocks"] == [], "Missing session layout")
+        return False
     blocks = [b for w in view["windows"] for layer in w["layers"] for b in layer["blocks"]]
     found = [b for b in blocks if b["block_id"] == bid]
     if not found:

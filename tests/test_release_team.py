@@ -265,3 +265,15 @@ class LifecycleTests(unittest.TestCase):
                 finish.assert_called_once_with(BID, claim.with_suffix(".jsonl"))
             else:
                 finish.assert_not_called()
+
+    def test_last_pane_requires_confirmed_empty_session(self):
+        row = dict(session=SID, role="api")
+        for blocks in ([], [{"block_id": BID}], None):
+            responses = [json.dumps(dict(session_id=SID)), json.dumps(dict(blocks=blocks))]
+            with patch.object(life, "read", side_effect=responses) as read:
+                if blocks == []:
+                    self.assertFalse(life.present(99, row, BID))
+                else:
+                    with self.assertRaisesRegex(ValueError, "Missing session layout"):
+                        life.present(99, row, BID)
+                read.assert_called_with(99, "block", "ls", "-s", SID, "--json")
