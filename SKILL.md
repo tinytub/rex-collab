@@ -1,6 +1,6 @@
 ---
 name: rex-collab
-description: Coordinate Rex agents and host-native subagents. For authorized team reviews, start or reuse reviewers and dispatch before reading project files or running tests. 通过 Rex 协调 Codex Desktop、Codex CLI、Antigravity CLI (agy)、OMP (omp) 和 Claude Code (CC)。用于原生 Subagent 与 Rex Agent 混合组队、按需规划、角色偏好、自然语言一键组队、在当前 Session 自动补齐 Pane 或 Window、跨 Session 收发、查看其他 Agent 进度、跨窗格提问与回报、任务交接、AGY 配额耗尽时被动故障转移（failover）、独立评审、讨论分歧和并行派发。普通终端操作用官方 rex。仅查看状态时不发送输入。
+description: Coordinate Rex agents and host-native subagents. For authorized team reviews, start or reuse reviewers and dispatch before reading project files or running tests. 通过 Rex 协调 Codex Desktop、Codex CLI、Antigravity CLI (agy)、OMP (omp) 和 Claude Code (CC)。用于原生 Subagent 与 Rex Agent 混合组队、按需规划、角色偏好、自然语言一键组队、在当前 Session 自动补齐 Pane 或 Window、跨 Session 收发、查看其他 Agent 进度、跨窗格提问与回报、任务交接、临时成员回收、主控中断后检查遗留 Agent、AGY 配额耗尽时被动故障转移（failover）、独立评审、讨论分歧和并行派发。普通终端操作用官方 rex。仅查看状态时不发送输入。
 ---
 
 # Rex 跨 Agent 协作
@@ -12,6 +12,12 @@ description: Coordinate Rex agents and host-native subagents. For authorized tea
 - 默认 `auto`。已有 Rex 上下文、点名 CLI、跨模型或需要可见终端的任务走 Rex。其他独立任务可用宿主原生 Subagent，前提是宿主提供工具且本轮允许委派。用户指定的渠道、人数、职责优先。只用 Rex 或全部可见时用 `rex-only`，禁止额外启动原生成员。明确要求混合时用 `hybrid`，至少一个原生和一个 Rex 执行者，缺少任一能力就说明缺口，不静默降级。
 - 主控统一列出自己、两边执行者及单列的候补。按任务号记录通道、真实成员 ID、基线、范围、写入路径、验收条件和状态。混合组队按[清单协议](references/roster.md)用 [roster.py](scripts/roster.py) 先 plan 后 check。主控也纳入写入冲突检查，依赖任务分轮做。无需按偏好选人的单一 Rex 任务沿用现有快速路径，不重复建队。
 - 原生任务用宿主委派和回执工具。只把 Rex 成员交给下方 Rex 脚本。已启动时发出的任务不要重复派发。分别核实回报来源，主控独立验证后统一汇报，任何成员缺证时不得宣布全队完成。原生任务不在 AGY 接管范围内。名称与布局约定仅适用于 Rex。
+
+## 成员生命周期
+
+只组队待命或明确常驻时给建队命令加 `--keep`。所有路径（含快速评审）保存返回的 `lifecycle`。按[回收协议](references/lifecycle.md)处理绑定、保留和恢复。新票未登记时在派发前 bind。看到 previous 时只提示同项目的遗留团队，必要时 recover 核实，禁止按空闲时间或主控消失直接关闭。
+
+**主控在最终回复前执行收尾**。先验收并保留证据，只处理本团队新建、已验收且无后续职责的临时成员。默认 manual 仅按用户明确要求退出。on-completion 和 on-stage 在整体任务验收后调用 `release-team.py complete`，on-stage 还在阶段结束时调用 stage。已复用成员、主控、待命或仍需修复复核的成员保留。候补只按协议处理。报告已关闭、保留、延后和不确定项。异常时不强杀、不重发。原生成员只用宿主提供的退出能力。
 
 ## 拆分与评审策略
 

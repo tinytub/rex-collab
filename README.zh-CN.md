@@ -144,6 +144,19 @@ python3 scripts/wait-team.py --session "$sid" --report "$a" "$task_a" --report "
 - 脚本只读 Rex，不发送任务，不打印终端内容。`observed_ms` 从本次等待开始计算。`report` 是候选回报，主控仍要读回原文。缺少 hooks 或终端格式不同可能需要人工核对。
 - 退出码 0 表示发现可检查的输入框或收齐候选回报，1 表示需要检查，124 表示超时。保留已回报者的状态，只跟进待处理成员。
 
+## 临时成员回收
+
+默认 `manual`，用户明确要求才退出。要让主控在任务验收后回收本次新建的临时成员，在用户级 `~/.config/rex-collab/config.toml` 添加以下配置（Python 3.11+）。
+
+```toml
+[lifecycle]
+cleanup = "on-completion"
+```
+
+`on-stage` 还允许阶段验收后释放不再需要的成员。只搭建待命时加 `--keep`。已有成员不会纳入本次回收。主控负责调用收尾脚本，单独运行建队或等待脚本不会触发退出。
+
+主控异常退出后，下次组队会提示同一发起目录的遗留登记。用 `python3 -B scripts/release-team.py list` 查看，再按[回收和恢复协议](references/lifecycle.md)核实。没有定时清理，不因空闲或超时强杀。状态和进程元数据保存在 `~/.local/state/rex-collab/`，不会记录对话内容。
+
 ## 使用边界
 
 - 发送成功只说明输入已提交。主控要核对任务号、执行者的实际回复和测试证据。遇到登录、信任或权限提示，由用户处理。

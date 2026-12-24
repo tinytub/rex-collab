@@ -144,6 +144,19 @@ python3 scripts/wait-team.py --session "$sid" --report "$a" "$task_a" --report "
 - The helper only reads Rex. It never sends input or prints terminal content. Each `observed_ms` measures time since this wait started. Read each candidate `report` in its pane. Missing hooks or different terminal formatting can require a manual check.
 - Exit code 0 indicates a prompt to check or all candidate reports found. Code 1 calls for inspection and 124 means timeout. Keep partial results and follow up only with pending members.
 
+## Release temporary agents
+
+The default is `manual`. To let the coordinator retire newly created workers after final verification, add this to `~/.config/rex-collab/config.toml` (Python 3.11+).
+
+```toml
+[lifecycle]
+cleanup = "on-completion"
+```
+
+Use `on-stage` to also release workers with no remaining duties after a verified stage. Use `create-team.py --keep` for standing teams. Reused panes are never enrolled. The coordinator calls `release-team.py complete TEAM --task BLOCK TICKET` after preserving the evidence. Setup and polling alone never trigger exit. Unknown prompts, background activity and changed identities prevent release.
+
+After an interruption, the next setup reports outstanding registrations from the same server and launch directory. Run `python3 -B scripts/release-team.py list` and then `recover TEAM --block BLOCK` with the same script. Recovery sends no input and drops records for confirmed absent targets. Verify ownership and work before explicitly requesting a manual release. There is no idle timer. Local metadata lives in `~/.local/state/rex-collab/` without transcripts. See the [coordinator protocol](references/lifecycle.md).
+
 ## Boundaries
 
 - Submitted input does not prove completion. Check the task ID, actual reply and test evidence. Leave login, trust and permission prompts to the user.

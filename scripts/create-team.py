@@ -1,6 +1,7 @@
 """Set up Rex members, or explicitly start a pair of independent Git reviews."""
 
 import argparse
+from contextlib import nullcontext
 import json
 import os
 from pathlib import Path
@@ -13,7 +14,8 @@ import time
 from uuid import uuid4
 
 
-failover = runpy.run_path(str(Path(__file__).with_name("failover.py")))
+lifecycle = runpy.run_path(str(Path(__file__).with_name("release-team.py")))
+failover = lifecycle["fail"]
 APP_NAMES = {"omp": "omp", "agy": "antigravity", "claude": "claude-code", "codex": "codex"}
 
 
@@ -176,7 +178,7 @@ def check_unmatched(view, excluded, missing):
             raise ValueError(f"Possible existing member in {bid}. Inspect before reuse.")
 
 
-def extend(view, anchor, groups, *, preflight=False):
+def extend(view, anchor, groups, *, preflight=False, tracking=None):
     sid = view["session_id"]
     current = block_ids(view)
     reused = {}
@@ -204,6 +206,8 @@ def extend(view, anchor, groups, *, preflight=False):
             bid = found[0]
             if len(found) != 1 or bid == anchor or current[bid][0] != window:
                 raise ValueError(f"Conflicting role: {role}. Inspect before reuse.")
+            if tracking:
+                tracking.reuse(bid)
             check_existing(sid, bid, node["block"])
             reused[role] = bid
         if not missing:
@@ -233,12 +237,17 @@ def extend(view, anchor, groups, *, preflight=False):
     added = []
     for method, payload in changes:
         payload.update(focus=False, idempotency_key=str(uuid4()))
-        result = rex("api", "call", "-s", sid, method, "-", payload=payload)
+        with tracking.creating() if tracking else nullcontext() as record:
+            result = rex("api", "call", "-s", sid, method, "-", payload=payload)
+            if set(result["block_ids"]) & (current.keys() | set(added)):
+                raise ValueError("Creation returned an existing block")
+            if tracking:
+                record(sid, result["block_ids"])
         added.extend(result["block_ids"])
     return reused, added
 
 
-def bind_watch(result, apps, source, role, brief, live):
+def bind_watch(result, apps, source, role, brief, live, *, tracking=None):
     """Only reserve dedicated panes. Never dispatch to an ordinary team member."""
     sid = result["session_id"]
     wait = failover["helpers"]["wait"]
@@ -267,7 +276,7 @@ def bind_watch(result, apps, source, role, brief, live):
     for app in apps:
         label = "agy-standby-" + app
         groups = member_groups([(label, label, app, ".")])
-        reused, added = extend(inspect(sid), source, groups)
+        reused, added = extend(inspect(sid), source, groups, tracking=tracking)
         result["added"].extend(added)
         result["reused"].update(reused)
         candidates = [bid for bid, (window, name) in block_ids(inspect(sid)).items()
@@ -291,7 +300,7 @@ def bind_watch(result, apps, source, role, brief, live):
             raise ValueError("Standby app changed during setup")
         task = "R" + uuid4().hex[:12]
         watch = failover["launch"](sid, source, spare, role, task, brief, digest, origin, dest)
-        return dict(watch, skipped=skipped)
+        return dict(watch, skipped=skipped, standby_pin=failover["pin"](dest), standby_role=label)
     return dict(state="inspect", reason="No empty standby", skipped=skipped)
 
 
@@ -314,6 +323,7 @@ def main():
     parser.add_argument("--exclude", action="append", default=[], choices=[*APP_NAMES, "claude-code"],
                         help="exclude a Rex CLI from this team and standby selection (repeatable)")
     parser.add_argument("--no-failover", action="store_true", help="skip the user policy for this team")
+    parser.add_argument("--keep", action="store_true", help="never enroll these new members for release")
     args = parser.parse_args()
     if args.read_only and (args.preview or args.review_base is not None):
         parser.error("--read-only requires live --member setup")
@@ -358,6 +368,9 @@ def main():
     identity = rex("whoami", "--json")
     if not identity["endpoint"].startswith("unix://"):
         raise ValueError("Use a local Rex server for local agent paths")
+    tracking = lifecycle["Setup"](identity["endpoint"], args.keep)
+    if identity.get("block_id"):
+        tracking.reuse(identity["block_id"])
     if args.session:
         target = args.session
         if target == "current":
@@ -372,17 +385,22 @@ def main():
             review = prepare_review(before, target, groups, args.review_base, language)
         if apps and not sources:
             live = failover["live_turn"](sid, target)
-        reused, added = extend(before, target, groups, preflight=bool(args.wait_ready))
+        reused, added = extend(before, target, groups, preflight=bool(args.wait_ready), tracking=tracking)
     else:
         name = args.name
         spec = team_spec(name, groups)
-        for session in rex("ls", "--json")["sessions"] or []:
+        sessions = rex("ls", "--json")["sessions"] or []
+        for session in sessions:
             if session["label"] == name:
                 raise ValueError(f"Session exists: {session['session_id']}. Inspect before reuse.")
-        result = rex("api", "call", "session.create", "-", payload=spec)
-        sid = result["session_id"]
-        reused = {}
-        added = [bid for window in result["initial_windows"] for bid in window["block_ids"]]
+        with tracking.creating() as record:
+            result = rex("api", "call", "session.create", "-", payload=spec)
+            sid = result["session_id"]
+            if any(sid == session["session_id"] for session in sessions):
+                raise ValueError("Creation returned an existing session")
+            reused = {}
+            added = [bid for window in result["initial_windows"] for bid in window["block_ids"]]
+            record(sid, added)
 
     view = inspect(sid)
     blocks = block_ids(view)
@@ -409,7 +427,7 @@ def main():
                      f"Reconcile existing reports from {reviewers} in session {sid}. "
                      f"Do not rerun pending checks. Give the merge decision in {language}.")
         try:
-            result["failover"] = bind_watch(result, apps, source, role, brief, live)
+            result["failover"] = bind_watch(result, apps, source, role, brief, live, tracking=tracking)
         except (OSError, ValueError, KeyError, TypeError, TimeoutError, subprocess.SubprocessError) as error:
             # Review startup may already have submitted both tasks. Keep their IDs.
             result.setdefault("failover", {}).update(state="inspect", source=source, role=role,
@@ -434,6 +452,7 @@ def main():
             "wait_ms": round((time.monotonic() - wait_start) * 1000),
             "blocks": ready_blocks,
         }
+    tracking.finish(result, groups)
     return result
 
 

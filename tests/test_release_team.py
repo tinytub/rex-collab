@@ -1,0 +1,267 @@
+from contextlib import redirect_stdout
+import fcntl
+from importlib.util import module_from_spec, spec_from_file_location
+from io import StringIO
+import json
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+if __package__:
+    from .test_create_team import team, snapshot, member
+else:
+    from test_create_team import team, snapshot, member
+
+spec = spec_from_file_location("release", Path(team.__file__).with_name("release-team.py"))
+life = module_from_spec(spec)
+spec.loader.exec_module(life)
+SID = "session:00000000-0000-0000-0000-000000000001"
+BID = "block:00000000-0000-0000-0000-000000000002"
+OLD = "block:00000000-0000-0000-0000-000000000003"
+TICKET = ("--task", BID, "R1")
+SCREEN = "❯ [R1] work\n⏺ [R1 DONE] validated\n────\n❯\n────\nstatus"
+
+
+class LifecycleTests(unittest.TestCase):
+    def setUp(self):
+        home = Path(self.enterContext(TemporaryDirectory()))
+        self.enterContext(patch.object(Path, "home", return_value=home))
+        self.enterContext(patch.object(life, "ROOT", home / "members"))
+        self.enterContext(patch.dict(life.fail, DEFAULT_ROOT=home / "watch"))
+        self.enterContext(patch.dict(os.environ, REX_BLOCK=OLD))
+        self.enterContext(patch.object(life, "read", self.rex))
+        self.enterContext(patch.dict(life.fail["screen"].__globals__, read_rex=self.rex))
+        self.config = home / ".config/rex-collab/config.toml"
+        self.config.parent.mkdir(parents=True)
+        self.endpoint = "unix:///rex"
+        self.before = snapshot("lead")
+        self.before["session_id"] = SID
+        self.before["windows"][0]["layers"][0]["blocks"][0]["block_id"] = OLD
+        self.view = json.loads(json.dumps(self.before))
+        self.blocks = self.view["windows"][0]["layers"][0]["blocks"]
+        self.blocks.append(dict(block_id=BID, label="api"))
+        self.proc = dict(pid=11, name="claude", path="/bin/claude", cwd=os.getcwd())
+        self.status = dict(app="claude-code", owner=dict(pid=11, name="claude"), state="done", updated_at="t")
+        self.records = [self.status]
+        self.screen = SCREEN
+        self.sent = []
+        self.crash = False
+        self.setup = None
+
+    def mode(self, mode="on-completion"):
+        self.config.write_text(f'[lifecycle]\ncleanup = "{mode}"\n')
+
+    def rex(self, deadline, *args):
+        if args[0] == "whoami":
+            return json.dumps(dict(endpoint=self.endpoint, block_id=OLD))
+        if args[0] == "session":
+            self.assertEqual(args[2], SID)
+            return json.dumps(self.view)
+        self.assertEqual(args[args.index("-s") + 1], SID)
+        self.assertEqual(args[args.index("-b") + 1], BID)
+        if args[0] == "capture":
+            return self.screen
+        if args[-1] == "process":
+            return json.dumps(dict(foreground=self.proc))
+        if args[-1] == "program_status":
+            return json.dumps(dict(records=self.records))
+        self.assertEqual(args, ("send", "--submit", "-s", SID, "-b", BID, "/exit"))
+        self.sent.append(BID)
+        if self.crash:
+            raise TimeoutError
+        self.blocks.pop()
+        return ""
+
+    def create(self, *, keep=False, watch=None):
+        self.setup = life.Setup(self.endpoint, keep)
+        with self.setup.creating() as record:
+            record(SID, [BID])
+        result = dict(session_id=SID, blocks={"api": BID, "other": OLD} if not watch else {},
+                      added=[BID], reused={"other": OLD}, failover=watch or {},
+                      ready={"blocks": {BID: {"task": "R1"}}})
+        groups = {"dev": [{"block": dict(label="api", options=dict(command=["/bin/claude"], cwd=os.getcwd()))}]}
+        self.setup.finish(result, groups)
+        return result["lifecycle"]
+
+    def invoke(self, action, *args, code=0):
+        out = StringIO()
+        cmd = ["release-team.py", action]
+        if action != "list":
+            cmd += [self.setup.team, *args]
+        with redirect_stdout(out), patch("sys.argv", cmd):
+            self.assertEqual(life.main(), code)
+        return json.loads(out.getvalue())
+
+    def test_create_integration_and_reuse_revokes_first_team(self):
+        self.mode()
+        who = dict(endpoint=self.endpoint, block_id=OLD)
+        with patch.dict(team.lifecycle, Setup=life.Setup), patch("shutil.which", return_value="/bin/claude"), \
+                patch.object(team, "rex", side_effect=[who, self.before, {"block_ids": [BID]}, self.view,
+                                                       who, self.view, {"foreground": self.proc}, self.view]), \
+                patch("sys.argv", ["create-team.py", "--session", "current", *member]):
+            first = team.main()["lifecycle"]
+            self.assertEqual(first["members"][0]["block"], BID)
+            self.assertEqual(first["cleanup"], "on-completion")
+            self.assertEqual(team.main()["lifecycle"]["members"], [])
+            self.assertEqual(self.invoke("list"), [])
+        self.assertFalse(self.sent)
+
+    def test_existing_block_in_creation_response_cannot_be_owned(self):
+        with patch.object(team, "rex", return_value={"block_ids": [OLD]}), \
+                patch("shutil.which", return_value="/bin/claude"), self.assertRaisesRegex(ValueError, "existing"):
+            team.extend(self.before, OLD, team.member_groups([member[1:]]), tracking=life.Setup(self.endpoint, False))
+        self.assertEqual(self.invoke("list"), [])
+
+    def test_manual_default_and_policy_downgrade(self):
+        self.assertEqual(self.create()["cleanup"], "manual")
+        self.mode()
+        self.invoke("complete", *TICKET, code=1)
+        self.assertFalse(self.sent)
+        self.assertEqual(self.invoke("manual", *TICKET), {BID: "closed"})
+        self.create()
+        self.blocks.append(dict(block_id=BID, label="api"))
+        self.mode("manual")
+        self.invoke("complete", *TICKET, code=1)
+        self.assertEqual(self.sent, [BID])
+
+    def test_completion_only_once_and_never_reused(self):
+        self.mode()
+        self.create()
+        self.invoke("stage", *TICKET, code=1)
+        self.assertFalse(self.sent)
+        self.assertEqual(self.invoke("complete", *TICKET, "--task", OLD, "R2"),
+                         {BID: "closed", OLD: "untracked"})
+        self.assertEqual(self.invoke("complete", *TICKET), {BID: "untracked"})
+        self.assertEqual(self.sent, [BID])
+
+    def test_stage_rebind_and_keep(self):
+        self.mode("on-stage")
+        self.create()
+        self.invoke("bind", "--task", BID, "R2")
+        self.invoke("stage", *TICKET, code=1)
+        self.assertFalse(self.sent)
+        self.screen = SCREEN.replace("R1", "R2")
+        self.assertEqual(self.invoke("stage", "--task", BID, "R2"), {BID: "closed"})
+        self.assertFalse(self.create(keep=True)["members"])
+
+    def test_recovery_lists_only_metadata_and_never_replays_uncertain_exit(self):
+        self.mode()
+        self.create()
+        self.assertEqual(life.Setup(self.endpoint, False).previous[0]["task"], "R1")
+        self.assertFalse(self.sent)
+        self.assertEqual(self.invoke("recover", "--block", BID), {BID: "present"})
+        self.assertFalse(self.sent)
+        self.crash = True
+        self.invoke("complete", *TICKET, code=1)
+        records = self.invoke("list")
+        self.assertEqual(records[0]["state"], "exiting")
+        self.assertNotIn("validated", (life.ROOT / "members.json").read_text())
+        self.invoke("manual", *TICKET, code=1)
+        self.blocks.pop()
+        self.assertEqual(self.invoke("recover", "--block", BID), {BID: "absent"})
+        self.assertEqual(self.sent, [BID])
+        self.assertEqual(self.invoke("list"), [])
+
+    def test_incomplete_setup_cannot_exit(self):
+        self.setup = life.Setup(self.endpoint, False)
+        with self.setup.creating() as record:
+            record(SID, [BID])
+        self.invoke("manual", "--block", BID, code=1)
+        self.invoke("keep", "--block", BID)
+        self.assertEqual(self.invoke("list"), [])
+        self.assertFalse(self.sent)
+
+    def test_unsafe_targets_are_retained(self):
+        self.mode()
+        self.create()
+        for changes in (dict(pid=12), dict(name="shell"), dict(cwd="/other"), dict(path="/other")):
+            with patch.dict(self.proc, changes):
+                self.invoke("complete", *TICKET, code=1)
+        for change in (dict(app="codex"), dict(state="working"), dict(state="blocked"), dict(state="idle"),
+                       dict(owner=dict(pid=77, name="claude")), dict(id="job")):
+            with patch.dict(self.status, change):
+                self.invoke("complete", *TICKET, code=1)
+        with patch.dict(os.environ, REX_BLOCK=BID):
+            self.invoke("complete", *TICKET, code=1)
+        with patch.dict(self.blocks[-1], label="other"):
+            self.invoke("complete", *TICKET, code=1)
+        with patch.object(self, "endpoint", "unix:///another"):
+            self.invoke("complete", *TICKET, code=1)
+        with patch.object(self, "records", self.records * 2):
+            self.invoke("complete", *TICKET, code=1)
+        for screen in (SCREEN.replace("R1", "R2"), SCREEN.replace("❯\n", "❯ draft\n"),
+                       SCREEN + "\nAllow this", SCREEN.replace("DONE", "BLOCKED")):
+            self.screen = screen
+            self.invoke("complete", *TICKET, code=1)
+        with patch.dict(life.fail, screen=unittest.mock.Mock(side_effect=[SCREEN.splitlines(), (SCREEN+"!").splitlines()])):
+            self.invoke("complete", *TICKET, code=1)
+        self.assertFalse(self.sent)
+
+    def test_failover_lock_and_unchanged_unused_standby(self):
+        self.mode()
+        root = life.fail["DEFAULT_ROOT"]
+        life.fail["private_root"](root)
+        self.blocks[-1]["label"] = "agy-standby-claude"
+        self.status["state"] = "idle"
+        self.screen = "Welcome\n───\n❯\n───"
+        events = root / "events"
+        events.write_text('{"state":"armed"}\n')
+        pin = life.fail["pin"](life.fail["standby"](float("inf"), SID, BID))
+        self.create(watch=dict(standby=BID, standby_role=self.blocks[-1]["label"], standby_pin=pin, events=str(events)))
+        self.invoke("complete", "--block", BID, code=1)
+        events.write_text('{"state":"no_handoff"}\n')
+        with (root / (BID + ".lock")).open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.assertEqual(self.invoke("complete", "--block", BID), {BID: "deferred"})
+        self.assertIsNone(life.finish_watch(BID, root / "other"))
+        with patch.dict(self.status, updated_at="later"):
+            self.invoke("complete", "--block", BID, code=1)
+        self.assertFalse(self.sent)
+        self.assertEqual(life.finish_watch(BID, events), "closed")
+        self.assertIsNone(life.finish_watch(BID, events))
+        self.assertEqual(self.sent, [BID])
+
+    def test_accepted_prompt_shapes_and_drafts(self):
+        samples = [
+            ("codex", "• [R1 DONE] verified", "›", "codex"),
+            ("agy", "▸ [R1 DONE] verified", ">", "antigravity"),
+            ("claude", "⏺ [R1 DONE] verified", "❯", "claude-code"),
+            ("omp", "[R1 DONE] verified\n[R1 DONE]\n15.7s · 18K tok this turn", "❯", "omp"),
+        ]
+        for cli, body, token, app in samples:
+            lines = [*body.splitlines(), "────", token, "────", "model"]
+            self.assertEqual(life.check_screen(cli, lines, "R1"), app)
+            lines[-3] += " draft"
+            with self.assertRaises(ValueError):
+                life.check_screen(cli, lines, "R1")
+
+    def test_invalid_policy_wrong_team_and_untracked_binding(self):
+        self.mode("always")
+        with self.assertRaisesRegex(ValueError, "lifecycle"):
+            self.create()
+        self.mode()
+        self.create()
+        with patch.object(self.setup, "team", "different"), self.assertRaisesRegex(ValueError, "Wrong team"):
+            self.invoke("complete", *TICKET)
+        self.invoke("bind", "--task", OLD, "R1", code=1)
+        self.assertFalse(self.sent)
+
+    def test_watcher_finalizes_only_normal_unused_standby(self):
+        root = life.fail["DEFAULT_ROOT"]
+        life.fail["private_root"](root)
+        claim = life.fail["task_file"](root, OLD, "R1")
+        args = ["failover.py", "--state-dir", str(root), "watch", "--session", SID, "--source", OLD,
+                "--standby", BID, "--task", "R1", "--role", "lead", "--managed"]
+        finish = unittest.mock.Mock()
+        for state, rc in (("reported R2", 0), ("closed", 1), ("closed", 0)):
+            claim.write_text(state)
+            with patch("sys.argv", args), patch("sys.stdin", StringIO('"brief"\n')), \
+                    patch.dict(life.fail["main"].__globals__, monitor=lambda *args: rc), \
+                    patch("runpy.run_path", return_value={"finish_watch": finish}):
+                self.assertEqual(life.fail["main"](), rc)
+            if state == "closed" and rc == 0:
+                finish.assert_called_once_with(BID, claim.with_suffix(".jsonl"))
+            else:
+                finish.assert_not_called()

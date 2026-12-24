@@ -6,7 +6,7 @@ import os
 from importlib.util import module_from_spec, spec_from_file_location
 import unittest
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts/create-team.py"
@@ -28,6 +28,7 @@ def snapshot(*roles):
 class RexTeamTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch.dict(team.failover, preference=lambda role: None))
+        self.enterContext(patch.dict(team.lifecycle, Setup=MagicMock()))
         self.rex = self.enterContext(patch.object(team, "rex"))
         self.enterContext(patch("shutil.which", side_effect=lambda name: "/bin/" + name))
 

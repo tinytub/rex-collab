@@ -384,7 +384,13 @@ def main():
             stop_event(root, json.load(sys.stdin))
             return 0
         brief = json.loads(sys.stdin.readline()) if args.managed else sys.stdin.read(4097)
-        return monitor(args, root, brief)
+        result = monitor(args, root, brief)
+        if args.managed and result == 0:
+            claim = task_file(root, args.source, args.task)
+            if claim.read_text() == "closed":
+                lifecycle = runpy.run_path(str(Path(__file__).with_name("release-team.py")))
+                lifecycle["finish_watch"](args.standby, claim.with_suffix(".jsonl"))
+        return result
     except (TimeoutError, subprocess.TimeoutExpired):
         emit("timeout")
         return 124
