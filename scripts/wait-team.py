@@ -27,16 +27,48 @@ def read_rex(deadline, *args):
     ).stdout
 
 
-def observe(session, block, task, deadline, expected=None, *, follow=False, on_repeat=None, on_ack=None):
+SGR = re.compile(r"\x1b\[[0-9;:]*m")
+
+
+def plain_lines(screen):
+    return [line.strip() for line in SGR.sub("", screen).splitlines() if line.strip()]
+
+
+def omp_lines(screen):
+    # OMP renders submitted prompts on a background, replies as plain text, and tool
+    # output / quoted examples in a foreground colour. Keep the latter out of markers.
+    recap = None
+    for raw in screen.splitlines():
+        line = SGR.sub("", raw).strip()
+        prefix = re.match(r"(?:\s*\x1b\[[0-9;:]*m)+", raw.lstrip())
+        style = prefix[0] if prefix else ""
+        # Rex wraps long OMP recap metadata even with --unwrap. Only collapse
+        # continuations with the same italic style, never a prompt or plain text.
+        if recap and style == recap and not line.startswith(("[", "❯")):
+            continue
+        recap = style if line.startswith("※ recap: ") and "\x1b[3m" in style else None
+        # An unstyled result caption on its own line is not a new [ticket] prompt.
+        if not style and line.startswith("[result] ") and line.endswith("[/]"):
+            line = "· " + line
+        elif line.startswith("[") and style:
+            if not ("\x1b[48;" in style and re.match(r"^\[[\w-]+\] ", line)):
+                line = "· " + line
+        if line:
+            yield line
+
+
+def observe(session, block, task, deadline, expected=None, *, follow=False, on_repeat=None, on_ack=None,
+            on_display=None):
     target = ("-s", session, "-b", block)
     records = json.loads(read_rex(deadline, "block", "call", *target, "program_status"))
     records = records.get("records") or []
-    screen = read_rex(deadline, "capture", *target, "--trim", "--unwrap")
-    visible = [line.strip() for line in screen.splitlines() if line.strip()]
-    tail = visible[-100:]
+    omp = any(r.get("app") == "omp" for r in records)
+    fmt = ("--format", "vt") if omp else ()
+    screen = read_rex(deadline, "capture", *target, "--trim", "--unwrap", *fmt)
+    plain = plain_lines(screen)
     if any(re.search(r"trust (this|the) (folder|directory|project)|sign in to continue|"
                      r"allow this (command|action)|do you want to proceed|是否信任|需要登录",
-                     line, re.I) for line in tail[-10:]):
+                     line, re.I) for line in plain[-10:]):
         return "waiting_input" if follow else "blocked"
     if not records or not follow and all(r["state"] == "working" for r in records):
         return "pending"
@@ -53,7 +85,13 @@ def observe(session, block, task, deadline, expected=None, *, follow=False, on_r
     if expected and len(expected) == 3 and proc["pid"] != expected[2]:
         return "inspect"
     # Claude Code can publish a second record for a background job under the same PID.
+    visible = list(omp_lines(screen)) if app == "omp" else plain
+    tail = visible[-100:]
     states = {r["state"] for r in current}
+    on_result = (lambda text: on_display(0, "result", text)) if on_display else None
+    if on_display and task and any(not r.get("id") and r["state"] != "idle" for r in current):
+        for step, kind, text in display_progress(tail, task, app):
+            on_display(step, kind, text)
     if "blocked" in states:
         return "waiting_input" if follow else "blocked"
     if "error" in states:
@@ -78,8 +116,8 @@ def observe(session, block, task, deadline, expected=None, *, follow=False, on_r
     if states != {"done"} or not any(not r.get("id") for r in current):
         return "pending"
     if app == "omp":
-        return omp_receipt(visible, task)
-    return receipt(tail, task, app, follow=follow)
+        return omp_receipt(visible, task, on_result=on_result)
+    return receipt(tail, task, app, follow=follow, on_result=on_result)
 
 
 AGY_HINT = "> Accept-edits mode: file edits auto-approved (shift+tab to cycle)"
@@ -112,7 +150,7 @@ def omp_turn(tail, task):
     return body
 
 
-def omp_receipt(tail, task):
+def omp_receipt(tail, task, *, on_result=None):
     # Plain OMP output has no assistant bullet. Require a final standalone tag
     # above the completed-turn timer, never an inline instruction or draft.
     body = omp_turn(tail, task)
@@ -131,6 +169,13 @@ def omp_receipt(tail, task):
         return "inspect" if any(line.startswith(f"[{task}] ") for line in tail) else "pending"
     if not any(line.startswith(body[-1] + " ") for line in body[:-1]):
         return "pending"
+    if footer[2] == "DONE" and on_result:
+        marker = re.compile(r"^\[" + re.escape(task) + r" DONE\]\s+\[result\]\s+(\S.*)$")
+        for line in reversed(body[:-1]):
+            match = marker.match(line)
+            if match and "[/]" in match[1]:
+                on_result(match[1].partition("[/]")[0].strip())
+                break
     return {"DONE": "report", "BLOCKED": "blocked", "FAILED": "failed"}[footer[2]]
 
 
@@ -189,7 +234,43 @@ def progress(tail, task, app):
     return step
 
 
-def receipt(tail, task, app, *, follow=False):
+def display_progress(tail, task, app):
+    """Return explicit displayable progress entries from the verified current turn."""
+    marker = re.compile(r"\[" + re.escape(task) + r" PROGRESS\]\s+([1-9]\d{0,5})\s+"
+                        r"\[(step|retrying|recovered)\]\s+(\S.*)$")
+    if app == "omp":
+        candidates = omp_turn(tail, task)
+    else:
+        bullets = "⏺•●▸" if app == "antigravity" else "⏺•●"
+        bullet = re.compile(r"^[" + bullets + r"]\s+")
+        candidates = []
+        for line in lines(tail, turn_start(tail)):
+            prefix = bullet.match(line)
+            if prefix:
+                candidates.append(line[prefix.end():])
+    items = []
+    for line in candidates:
+        match = marker.match(line)
+        if match:
+            # OMP also renders quoted examples as plain output. Only admit bounded captions.
+            caption = match[3].strip()
+            caption, end, _ = caption.partition("[/]")
+            if app == "omp" and not end:
+                continue
+            caption = caption.strip()
+            if caption:
+                items.append((int(match[1]), match[2], caption))
+    return items
+
+
+def result_text(match):
+    if not match or match[1] != "DONE" or not match[2]:
+        return None
+    found = re.match(r"\[result\]\s+(\S.*)$", match[2].strip())
+    return found[1].partition("[/]")[0].strip() if found else None
+
+
+def receipt(tail, task, app, *, follow=False, on_result=None):
     body = []
     assistant = ack_block = False
     marker = re.compile(r"\[" + re.escape(task) + r" (DONE|BLOCKED|FAILED)\](?:\s+(.+))?")
@@ -216,15 +297,27 @@ def receipt(tail, task, app, *, follow=False):
         if (header and verdict) or (footer and not body[i - 1][0]):
             if match[1] == "FAILED":
                 return "failed" if follow else "inspect"
-            return "report" if match[1] == "DONE" else "blocked"
+            if match[1] == "DONE":
+                if on_result:
+                    text = result_text(match)
+                    if text is None and footer:
+                        for earlier, earlier_header in reversed(body[:i]):
+                            if earlier_header and earlier and earlier[1] == "DONE":
+                                text = result_text(earlier)
+                                if text is not None:
+                                    break
+                    if text is not None:
+                        on_result(text)
+                return "report"
+            return "blocked"
     return "pending"
 
 
-def wait(session, targets, timeout, *, expected=None, emit=None, stall=180, on_ack=None):
+def wait(session, targets, timeout, *, expected=None, emit=None, stall=180, on_ack=None, on_display=None):
     start = time.monotonic()
     deadline = start + timeout
     results = {block: {"state": "pending"} for block in targets}
-    follow = emit is not None
+    follow = emit is not None or on_display is not None
     last = dict.fromkeys(targets, start)
     steps = dict.fromkeys(targets, 0)
     warned = set()
@@ -239,8 +332,9 @@ def wait(session, targets, timeout, *, expected=None, emit=None, stall=180, on_a
             hints = []
             try:
                 state = observe(session, block, task, deadline, expected[block] if expected else None,
-                                follow=follow, on_repeat=hints.append if follow else None,
-                                on_ack=(lambda: on_ack(block, task)) if on_ack else None)
+                                follow=follow, on_repeat=hints.append if emit is not None else None,
+                                on_ack=(lambda: on_ack(block, task)) if on_ack else None,
+                                on_display=on_display)
             except (TimeoutError, subprocess.TimeoutExpired):
                 return "timeout", results
             except (subprocess.CalledProcessError, OSError, ValueError, TypeError, KeyError):
@@ -258,8 +352,9 @@ def wait(session, targets, timeout, *, expected=None, emit=None, stall=180, on_a
                     key = (block, steps[block], kind)
                     if key not in warned:
                         warned.add(key)
-                        emit({"block": block, "task": task, "state": "repeated_work",
-                              "kind": kind, "step": steps[block], "observed_ms": elapsed})
+                        if emit is not None:
+                            emit({"block": block, "task": task, "state": "repeated_work",
+                                  "kind": kind, "step": steps[block], "observed_ms": elapsed})
                 if state in ("pending", "running"):
                     if now - last[block] >= stall:
                         state = "stalled"
@@ -269,7 +364,8 @@ def wait(session, targets, timeout, *, expected=None, emit=None, stall=180, on_a
                     continue
                 changed = True
                 results[block] = {"state": state, "observed_ms": elapsed, "step": steps[block]}
-                emit({"block": block, "task": task, **results[block]})
+                if emit is not None:
+                    emit({"block": block, "task": task, **results[block]})
             elif state != "pending":
                 results[block] = {"state": state, "observed_ms": elapsed}
                 if state == "check_input":

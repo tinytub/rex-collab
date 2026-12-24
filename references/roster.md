@@ -53,6 +53,27 @@ JSON
 4. 向用户展示两边的成员、职责、任务号和状态。将完整 ID 留在主控清单。已发任务按原通道等待；原生看宿主回执，Rex 看原窗格。部分失败要记录已有成员，不能整组重建。来源不确定时标为待核实。
 5. 一个原生失败不能触发 AGY 故障转移。为受监控的只读角色填好 `via`（rex）、`session`、`member`、`task`，主控用 `lead` 行。核实监控日志及候补回报后，把完整的 `reported` 事件放入顶层 `handoff`，将清单从 stdin 交给 `python3 -B "$skill_dir/scripts/roster.py" takeover`。以返回清单继续验收。它核对原任务、角色、会话和双方 ID，仅释放对应候补，保留 `failover.previous` 及新票，停用原窗格和旧票。新票必须重新提供回执和核实依据，主控接管也一样。Rex 替补看不到原生回执时必须说明缺口，不得认定全队已验收。
 
+## Run lifecycle
+
+多成员协作由主控在同一发起目录选一个未使用的 run_id（1–64 位字母、数字、下划线或短横线）。它关联整个用户委托，跨轮复用，team 仍表示成员归属。以下命令在仓库根使用。
+
+```sh
+python3 -B scripts/task.py run review-01 planning --title 'Review the query plan'
+python3 -B scripts/task.py run review-01 working
+# Include "run_id": "review-01" in each task.py send assignment.
+# For --review-base tickets already submitted at startup, attach their real IDs instead.
+python3 -B scripts/task.py run review-01 review --attach "$ticket_a" --attach "$ticket_b"
+python3 -B scripts/task.py run review-01 writing
+# Finish after all associated tickets are accepted or resolved.
+python3 -B scripts/task.py run review-01 done --summary 'Checked index coverage and documented one exception'
+```
+
+普通派发可在原票已核实停止并 resolve 后为替代票加 replaces 指向原票。关联不触发重试、接管或重发。旧版无 run_id 时仍可派发。先同步协调端脚本再启用新字段，旧版看板可能将动态字段变化误判为身份变更。
+
+成员用原票号在当前轮次单独一行报告，步骤号严格递增。正常里程碑形如 `[R17 PROGRESS] 1 [step] Checked caller [/]`，实际重试和恢复时改用 `[retrying]` 和 `[recovered]`。成功首行可写 `[R17 DONE] [result] All callers checked [/]`，随后另起行给证据，末行单独重复原标记。每条摘要只取到同行第一个 `[/]` 为止，OMP 必须匹配结束标记才保存摘要。旧格式仍按原协议处理。
+
+主控并行运行各票的 task.py resume --timeout，收集仍可见的标记。只在标记所在行写适合展示的短摘要，不放凭据、命令输出或私有原文。每票保留最近 32 条显式进度，每条至多 160 字符。屏幕滚动或换行可能导致遗漏或截断，不据此自动验收。计时依据登记、首次观察到回报及主控结清的本地时刻。只读看板不采集终端正文。已结票的树形摘要只展示验收依据首行，其余内容可在详情中查看。
+
 ## 任务持久化与恢复
 
 从建队时的发起目录执行。只投递用户已授权的 Rex 任务。先核对成员、目录、输入框和写入边界。取一行 Rex 分工，补上 `team`（建队返回的 `lifecycle.team`）、完整 Session ID、Block ID 和本轮票号。`role` 用实际 Block 标签。只有在成员尚未就绪、未拿到票号时才另用 `wait-team.py --ready`。已有票沿用原号。以下变量分别来自已核实的组队结果和就绪回执。

@@ -20,11 +20,11 @@ class WaitTests(unittest.TestCase):
     def setUp(self):
         self.read = self.enterContext(patch.object(team, "read_rex"))
 
-    def sample(self, text, state="done", pid=1, app="codex", follow=False):
+    def sample(self, text, state="done", pid=1, app="codex", follow=False, on_display=None):
         status = {"state": state, "app": app, "owner": {"pid": pid}}
         self.read.side_effect = [json.dumps({"records": [status]}), text,
                                  '{"foreground":{"pid":1}}']
-        return team.observe(sid, a, "R42", 99, follow=follow)
+        return team.observe(sid, a, "R42", 99, follow=follow, on_display=on_display)
 
     def test_echo_and_earlier_task_are_not_reports(self):
         self.assertEqual(self.sample("› [R42 DONE] echo\n• [R41 DONE] old"), "pending")
@@ -246,3 +246,203 @@ class WaitTests(unittest.TestCase):
         self.assertEqual(team.omp_receipt(tail, "R42"), "inspect")
         self.assertEqual(team.omp_receipt(tail, "R4"), "pending")
         self.assertEqual(team.omp_receipt(tail, "R43"), "pending")
+
+    def test_omp_quoted_examples_do_not_become_prompts_or_receipts(self):
+        prompt = "\x1b[0m\x1b[48;2;24;24;37m "
+        quote = " \x1b[0m\x1b[38;2;166;227;161m"
+        screen = "\n".join([prompt + "[R42] review", " [R42 ACK]", quote + "[step] example",
+                            quote + "[R4] sample", quote + "[R42 PROGRESS] 1 [step] example [/]",
+                            " [R42 PROGRESS] 1 [step] real [/]", " [R42 DONE] verified",
+                            " [R42 DONE]", "3s · 1K tok this turn"])
+        lines = list(team.omp_lines(screen))
+        self.assertEqual(team.omp_receipt(lines, "R42"), "report")
+        self.assertEqual(team.display_progress(lines, "R42", "omp"), [(1, "step", "real")])
+        for bad in (screen.replace(quote + "[R4]", prompt + "[R4]"),
+                    screen.replace(" [R42 DONE]", quote + "[R42 DONE]")):
+            self.assertEqual(team.omp_receipt(list(team.omp_lines(bad)), "R42"), "pending")
+        italic = "\x1b[0m\x1b[3m\x1b[38;2;150;156;181m"
+        wrapped = screen + "\n" + italic + "※ recap: checked\n" + italic + "continuation"
+        self.assertEqual(team.omp_receipt(list(team.omp_lines(wrapped)), "R42"), "report")
+        for extra in ("new input", italic + "[R43] next", prompt + "[R44] next"):
+            self.assertEqual(team.omp_receipt(list(team.omp_lines(wrapped + "\n" + extra)), "R42"), "pending")
+
+    def test_omp_result_on_next_line_does_not_start_a_new_turn(self):
+        screen = ("[R42] sum\n[R42 ACK]\n[R42 DONE] sum is 85\n[result] 85 [/]\n"
+                  "[R42 DONE]\n3s · 1K tok this turn")
+        lines = list(team.omp_lines(screen))
+        self.assertEqual(team.omp_receipt(lines, "R42"), "report")
+        self.assertTrue(team.acknowledged(lines, "R42", "omp"))
+        for prompt in ("\x1b[48;2;24;24;37m[result] 85 [/]", "[other] 85 [/]"):
+            changed = screen.replace("[result] 85 [/]", prompt)
+            self.assertEqual(team.omp_receipt(list(team.omp_lines(changed)), "R42"), "pending")
+
+    def test_omp_prompt_guard_includes_wrapped_recap(self):
+        italic = "\x1b[0m\x1b[3m\x1b[38;2;150;156;181m"
+        text = f"{italic}※ recap: checked\n{italic}Allow this command?"
+        self.assertEqual(self.sample(text, "working", app="omp"), "blocked")
+
+    def test_display_stops_at_first_terminator(self):
+        for app, bullet in (("claude-code", "⏺"), ("codex", "•"), ("antigravity", "▸"), ("omp", "")):
+            with self.subTest(app=app):
+                prefix = bullet + " " if bullet else ""
+                body = [prefix + "[R42 PROGRESS] 1 [step] ready [/] private [/]",
+                        prefix + "[R42 DONE] [result] ok [/] private [/]"]
+                items = []
+                if app == "omp":
+                    team.omp_receipt(body + ["[R42 DONE]", "3s · 1K tok this turn"], "R42", on_result=items.append)
+                else:
+                    team.receipt(body, "R42", app, on_result=items.append)
+                self.assertEqual(items, ["ok"])
+                self.assertEqual(team.display_progress(body, "R42", app), [(1, "step", "ready")])
+
+    def test_display_progress_reports_explicit_markers_in_order(self):
+        items = []
+        collect = lambda *args: items.append(args)
+        text = "\n".join([
+            "⏺ [R42 PROGRESS] 1 [step] read API",
+            "  hidden continuation",
+            "⏺ [R42 PROGRESS] 2 [retrying] rerun tests",
+            "⏺ [R42 PROGRESS] 2 [recovered] tests pass",
+            "⏺ [R42 PROGRESS] 2 [step] read API",
+            "⏺ plain body private",
+        ])
+        state = self.sample(text, "working", follow=True, on_display=collect)
+        self.assertEqual(state, 2)
+        self.assertEqual(items, [(1, "step", "read API"), (2, "retrying", "rerun tests"),
+                                 (2, "recovered", "tests pass"), (2, "step", "read API")])
+        self.assertNotIn("hidden", json.dumps(items))
+        self.assertNotIn("private", json.dumps(items))
+        items.clear()
+        self.assertEqual(self.sample("⏺ [R42 PROGRESS] 1 legacy", "working", follow=True,
+                                     on_display=collect), 1)
+        self.assertEqual(items, [])
+        self.assertEqual(self.sample("▸ [R42 PROGRESS] 1 [step] agy", "working", app="antigravity",
+                                     follow=True, on_display=collect), 1)
+        self.assertEqual(items, [(1, "step", "agy")])
+
+    def test_display_ignores_echo_other_turn_task_and_unverified_lines(self):
+        items = []
+        collect = lambda *args: items.append(args)
+        for text in (
+            "❯ [R42 PROGRESS] 1 [step] echo",
+            "> [R42 PROGRESS] 1 [step] echo",
+            "❯ [R42] task\n  [R42 PROGRESS] 1 [step] wrapped",
+            "⏺ [R41 PROGRESS] 1 [step] stale task",
+            "[R42 PROGRESS] 1 [step] no bullet",
+            "▸ [R42 PROGRESS] 1 [step] wrong bullet",
+            "⏺ [R42 PROGRESS] 1 [unknown] bad kind",
+            "⏺ [R42 PROGRESS] 1 [step]",
+            "⏺ [R42 PROGRESS] 0 [step] zero",
+            "⏺ [R42 PROGRESS] 1 [step] old turn\n❯ next task",
+            "⏺ [R42 PROGRESS] 1 [step] body\n─\n❯ next turn",
+        ):
+            items.clear()
+            self.sample(text, "working", follow=True, on_display=collect)
+            self.assertEqual(items, [], text)
+        self.assertEqual(self.sample("⏺ [R42 PROGRESS] 1 [step] wrong pid", "working", pid=2,
+                                     follow=True, on_display=collect), "inspect")
+        self.assertEqual(items, [])
+
+    def test_display_recovers_progress_and_verified_result_on_terminal_states(self):
+        items = []
+        collect = lambda *args: items.append(args)
+        text = "⏺ [R42 PROGRESS] 1 [step] inspected\n⏺ [R42 DONE] [result] summary"
+        self.assertEqual(self.sample(text, on_display=collect), "report")
+        self.assertEqual(items, [(1, "step", "inspected"), (0, "result", "summary")])
+        items.clear()
+        footer = ("⏺ [R42 PROGRESS] 1 [step] inspected\n⏺ [R42 DONE] [result] summary\n"
+                  "evidence line\n[R42 DONE]")
+        self.assertEqual(self.sample(footer, on_display=collect), "report")
+        self.assertEqual(items, [(1, "step", "inspected"), (0, "result", "summary")])
+        for state, expected in (("blocked", "waiting_input"), ("error", "failed")):
+            items.clear()
+            self.assertEqual(self.sample(
+                "⏺ [R42 PROGRESS] 1 [step] visible\n⏺ [R42 DONE] [result] no",
+                state, follow=True, on_display=collect), expected)
+            self.assertEqual(items, [(1, "step", "visible")])
+        for text in ("⏺ [R42 BLOCKED] [result] nope", "❯ [R42 DONE] [result] echo",
+                     "[R42 DONE] [result] plain", "⏺ [R42 DONE] [result] old\n❯ next",
+                     "⏺ [R41 DONE] [result] old", "⏺ [R42 DONE] verdict",
+                     "⏺ [R42 DONE] [result]"):
+            items.clear()
+            state = self.sample(text, on_display=collect)
+            self.assertIn(state, ("blocked", "pending", "report"))
+            self.assertNotIn("result", [kind for _, kind, _ in items])
+        items.clear()
+        self.assertEqual(self.sample(
+            "⏺ [R42 DONE] [result] old\n❯ next turn\n⏺ [R42 DONE] [result] new",
+            on_display=collect), "report")
+        self.assertEqual(items, [(0, "result", "new")])
+
+    def test_omp_display_uses_completed_turn_body_and_verified_result(self):
+        def sample(text, state="done", on_display=None, name="omp"):
+            record = {"state": state, "app": "omp", "owner": {"pid": 11}}
+            self.read.side_effect = [json.dumps({"records": [record]}), text,
+                                     json.dumps({"foreground": {"pid": 11, "name": name}})]
+            return team.observe(sid, a, "R42", 99, follow=True, on_display=on_display)
+        items = []
+        collect = lambda *args: items.append(args)
+        footer = "\n\uf017 15.7s · 18K tok this turn\n─────\n❯ [R42 PROGRESS] 9 [step] draft [/]\n─────\nmodel"
+        reply = ("[R42] task\n[R42 PROGRESS] 1 [step] read file [/]\n"
+                 "[R42 PROGRESS] 2 [retrying] rerun [/]\n[R42 DONE] [result] final [/]\n[R42 DONE]")
+        self.assertEqual(sample(reply + footer, on_display=collect), "report")
+        self.assertEqual(items, [(1, "step", "read file"), (2, "retrying", "rerun"),
+                                 (0, "result", "final")])
+        items.clear()
+        example = reply.replace("read file [/]", "read file on its own line").replace("final [/]", "example")
+        self.assertEqual(sample(example + footer, on_display=collect), "report")
+        self.assertEqual(items, [(2, "retrying", "rerun")])
+        items.clear()
+        unverified = ("[R42] task\n[R42 DONE] [result] private [/]\n" +
+                      footer.replace("[R42 PROGRESS] 9 [step] draft", "suggestion"))
+        self.assertEqual(sample(unverified, on_display=collect), "pending")
+        self.assertEqual(items, [])
+        items.clear()
+        wrong = ("[R41] other task\n[R42 PROGRESS] 1 [step] stale [/]\n"
+                 "[R42 DONE] [result] stale [/]\n[R42 DONE]\n" + footer)
+        self.assertEqual(sample(wrong, on_display=collect), "pending")
+        self.assertEqual(items, [])
+        items.clear()
+        blocked = ("[R42] task\n[R42 PROGRESS] 1 [step] seen [/]\n[R42 BLOCKED] [result] no\n"
+                   "[R42 BLOCKED]\n" + footer)
+        self.assertEqual(sample(blocked, on_display=collect), "blocked")
+        self.assertEqual(items, [(1, "step", "seen")])
+        items.clear()
+        legacy = "[R42] task\n[R42 PROGRESS] 1 read file\n[R42 DONE] verdict\n[R42 DONE]\n" + footer
+        self.assertEqual(sample(legacy, on_display=collect), "report")
+        self.assertEqual(items, [])
+        items.clear()
+        self.assertEqual(sample(reply + footer, name="sh", on_display=collect), "inspect")
+        self.assertEqual(items, [])
+
+    def test_wait_forwards_display_without_leaking_text_or_deduplicating(self):
+        events, items = [], []
+        def frame(state, text):
+            return [json.dumps({"records": [{"app": "codex", "owner": {"pid": 1}, "state": state}]}),
+                    text, '{"foreground":{"pid":1}}']
+        progress = ("⏺ [R42 PROGRESS] 1 [step] secret progress\n"
+                    "⏺ [R42 PROGRESS] 2 [retrying] secret retry")
+        self.read.side_effect = (frame("working", progress) +
+                                 frame("done", progress + "\n⏺ [R42 DONE] [result] secret result"))
+        with patch.object(team.time, "sleep"):
+            status, results = team.wait(sid, {a: "R42"}, 10, emit=events.append,
+                                        on_display=lambda *args: items.append(args))
+        self.assertEqual(status, "observed")
+        self.assertEqual(results[a]["state"], "report")
+        self.assertEqual(items, [(1, "step", "secret progress"), (2, "retrying", "secret retry"),
+                                 (1, "step", "secret progress"), (2, "retrying", "secret retry"),
+                                 (0, "result", "secret result")])
+        self.assertNotIn("secret", json.dumps([events, results]))
+
+    def test_wait_display_callback_without_emit_still_observes_progress(self):
+        items = []
+        def frame(state, text):
+            return [json.dumps({"records": [{"app": "codex", "owner": {"pid": 1}, "state": state}]}),
+                    text, '{"foreground":{"pid":1}}']
+        self.read.side_effect = (frame("working", "⏺ [A PROGRESS] 1 [step] one") +
+                                 frame("done", "⏺ [A PROGRESS] 1 [step] one\n⏺ [A DONE] [result] done"))
+        with patch.object(team.time, "sleep"):
+            status, results = team.wait(sid, {a: "A"}, 10,
+                                        on_display=lambda *args: items.append(args))
+        self.assertEqual((status, results[a]["state"]), ("observed", "report"))
+        self.assertEqual(items, [(1, "step", "one"), (1, "step", "one"), (0, "result", "done")])

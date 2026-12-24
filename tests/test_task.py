@@ -48,6 +48,53 @@ class TaskTests(RexFixture):
                 task.send(dict(self.data, **change))
         self.assertEqual(self.submit.call_count, 1)
 
+    def test_run_progress_replay_and_summary(self):
+        data = dict(self.data, run_id="review")
+        with self.assertRaisesRegex(ValueError, "open run"):
+            task.send(data)
+        task.update_run("review", "working", "Review retry handling")
+        task.send(data)
+        with self.assertRaises(ValueError):
+            task.send(self.data)
+        self.status["state"] = "working"
+        self.screen = ("⏺ [R1 PROGRESS] 1 [step] Checking\n"
+                       "⏺ [R1 PROGRESS] 2 [retrying] Busy\n"
+                       "⏺ [R1 PROGRESS] 3 [recovered] Available")
+        for _ in range(2):
+            row = task.resume("R1", 0)
+            self.assertEqual([e["kind"] for e in row["events"]], ["step", "retrying", "recovered"])
+        self.screen = SCREEN.replace("validated", "[result] Ready\nprivate output")
+        self.status["state"] = "done"
+        with redirect_stdout(StringIO()):
+            reported = task.resume("R1", 2)
+        self.assertEqual(reported["result"], "Ready")
+        self.assertNotIn("private output", (life.ROOT / "tasks.json").read_text())
+        self.assertEqual(task.resume("R1", 0)["reported_at"], reported["reported_at"])
+        with self.assertRaisesRegex(ValueError, "open tickets"):
+            task.update_run("review", "done", summary="Too early")
+        accepted = task.record("R1", "accept", note="Confirmed")
+        self.assertGreaterEqual(accepted["closed_at"], reported["reported_at"])
+        task.update_run("review", "writing")
+        run = task.update_run("review", "done", summary="Complete")
+        self.assertEqual(task.update_run("review", "done", summary="Complete"), run)
+        self.assertTrue(task.send(data)["duplicate"])
+        with self.assertRaisesRegex(ValueError, "closed"):
+            task.update_run("review", "working")
+        with self.assertRaisesRegex(ValueError, "open run"):
+            task.send(dict(data, task="R2"))
+
+    def test_replacement_requires_explicit_resolution_in_same_run(self):
+        task.update_run("work", "working", "Check")
+        task.send(dict(self.data, run_id="work"))
+        new = dict(self.data, run_id="work", task="R2", replaces="R1")
+        with self.assertRaisesRegex(ValueError, "resolved"):
+            task.send(new)
+        task.record("R1", "resolve", note="Stopped")
+        self.assertFalse(task.send(new)["duplicate"])
+        with self.assertRaises(ValueError):
+            task.send(dict(self.data, run_id="work", task="R2"))
+        self.assertEqual(self.submit.call_count, 2)
+
     def test_ambiguous_submission_never_replays_even_after_resolve(self):
         self.submit.side_effect = subprocess.TimeoutExpired("rex", 2)
         with self.assertRaises(subprocess.TimeoutExpired):
@@ -90,6 +137,17 @@ class TaskTests(RexFixture):
         self.assertTrue(task.send(self.data)["duplicate"])
         self.assertEqual(self.submit.call_count, 1)
 
+    def test_repeat_hint_does_not_consume_the_progress_caption(self):
+        task.send(self.data)
+        def wait(*args, emit, on_display, **kwargs):
+            on_display(1, "step", "Checked")
+            emit(dict(state="repeated_work", step=1))
+            emit(dict(state="progress", step=1))
+            return "timeout", {BID: {"state": "progress"}}
+        with patch.dict(task.helpers, wait=wait), redirect_stdout(StringIO()):
+            row = task.resume("R1", 1)
+        self.assertEqual(row["events"][0]["text"], "Checked")
+
     def test_implicit_ack_no_acceptance_and_pid_change(self):
         task.send(self.data)
         self.screen = SCREEN
@@ -127,10 +185,13 @@ class TaskTests(RexFixture):
         result = dict(session_id=SID, blocks={"api": BID}, added=[BID],
                       review=dict(base="base", tasks={"api": "R1"}))
         setup.finish(result, {"dev": [{"block": dict(label="api", options=dict(command=["claude"], cwd=os.getcwd()))}]})
+        task.update_run("startup", "planning", "Verify")
+        task.update_run("startup", "review", attach=["R1"])
         self.screen = SCREEN
         self.status["state"] = "done"
         row = task.resume("R1", 0)
         self.assertEqual((row["delivery"], row["state"]), ("startup", "reported"))
+        self.assertEqual(row["run_id"], "startup")
         with self.assertRaises(ValueError):
             task.send(self.data)
         self.submit.assert_not_called()
