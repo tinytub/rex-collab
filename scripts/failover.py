@@ -72,15 +72,33 @@ def screen(deadline, session, block):
     return [line.strip() for line in text.splitlines() if line.strip()]
 
 
-def check_prompt(app, lines):
-    prompts = {"codex": ("›", "› Ask Codex to do anything"), "claude-code": ("❯",)}
-    require(app in prompts, "Use an idle Claude Code or Codex standby")
-    token = prompts[app][0]
+def empty_prompt(app, lines, *, standby=False):
+    token = {"codex": "›", "antigravity": ">"}.get(app, "❯")
     indices = [i for i, line in enumerate(lines) if line.startswith(token)]
-    require(len(indices) == 1, "Ambiguous standby prompt")
-    i = indices[0]
-    require(0 < i < len(lines) - 1 and lines[i] in prompts[app] and
-            all(re.fullmatch("─{3,}", lines[n]) for n in (i - 1, i + 1)), "Standby is not empty")
+    if not indices or (standby and len(indices) != 1):
+        return False
+    i = indices[-1]
+    if not 0 < i < len(lines) - 1:
+        return False
+    prompt = lines[i]
+    top = r"─{3,}(?: [\U000f0000-\U000ffffd] .+ ─+)?" if app == "omp" else r"─{3,}"
+    framed = bool(re.fullmatch(top, lines[i - 1]) and re.fullmatch("─{3,}", lines[i + 1]))
+    if app == "codex" and prompt == helpers["CODEX_HINT"]:
+        # Codex 0.180 renders the composer with a background instead of rules.
+        return framed or (bool(re.match(r"GPT-\S+ .* · ", lines[i + 1])) and
+                          "? for shortcuts" in lines[-1] and len(lines) - i <= 5)
+    if not framed:
+        return False
+    if app == "antigravity" and prompt == helpers["AGY_HINT"]:
+        return True
+    if app == "omp" and re.fullmatch(r"❯ +\U000f0636 \U000f0312 to change thinking effort", prompt):
+        return True
+    return prompt == token
+
+
+def check_prompt(app, lines):
+    require(app in ("codex", "claude-code"), "Use an idle Claude Code or Codex standby")
+    require(empty_prompt(app, lines, standby=True), "Standby is not empty")
     require(not re.search(r"esc (?:dismiss|cancel)|enter (?:select|confirm)|sign in|trust this|"
                           r"allow this|do you want to proceed", " ".join(lines[-12:]), re.I),
             "Standby requires attention")

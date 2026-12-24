@@ -82,11 +82,15 @@ def observe(session, block, task, deadline, expected=None, *, follow=False, on_r
     return receipt(tail, task, app, follow=follow)
 
 
+AGY_HINT = "> Accept-edits mode: file edits auto-approved (shift+tab to cycle)"
+CODEX_HINT = "› Ask Codex to do anything"
+
+
 def turn_start(tail):
     # A new user turn invalidates older markers. Do not match wrapped prompt text.
     prompt = re.compile(r"^[❯›>]\s+")
     start = next((i + 1 for i in reversed(range(len(tail))) if prompt.match(tail[i])
-                  and tail[i] != "› Ask Codex to do anything"), 0)
+                  and tail[i] not in (CODEX_HINT, AGY_HINT)), 0)
     return start
 
 
@@ -112,7 +116,7 @@ def omp_receipt(tail, task):
     # Plain OMP output has no assistant bullet. Require a final standalone tag
     # above the completed-turn timer, never an inline instruction or draft.
     body = omp_turn(tail, task)
-    while body and (body[-1].startswith("───") or re.fullmatch(r"\S+\s+[\d.]+\s+tok/s?", body[-1])):
+    while body and (body[-1].startswith(("───", "※ recap: ")) or re.fullmatch(r"\S+\s+[\d.]+\s+tok/s?", body[-1])):
         body.pop()
     if not body or not re.search(r"\b(?:tok|tokens?)(?: · <?\$\d+(?:\.\d+)?)? this turn\b", body[-1]):
         return "pending"

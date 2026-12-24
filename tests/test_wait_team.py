@@ -195,6 +195,10 @@ class WaitTests(unittest.TestCase):
                                      json.dumps({"foreground": {"pid": 11, "name": name}})]
             return team.observe(sid, a, "R42", 99, follow=True)
         self.assertEqual(sample(reply + footer), "report")
+        recap = footer.replace("this turn", "this turn\n※ recap: Verified the answer.")
+        self.assertEqual(sample(reply + recap), "report")
+        self.assertEqual(sample(recap.replace("Verified the answer.", "[R42 DONE] verdict")), "pending")
+        self.assertEqual(sample(reply + recap.replace("※ recap:", "new input:")), "pending")
         speed = footer.replace("\n─────", "\n\uf0e4 47.3 tok/s\n─────", 1)
         self.assertEqual(sample(reply + speed), "report")
         for cost in ("$0.01", "<$0.01"):

@@ -178,13 +178,10 @@ def present(deadline, row, bid):
     return True
 
 
-def check_screen(cli, lines, task):
+def check_screen(cli, lines, task, *, prediction=False):
     app = {"claude": "claude-code", "agy": "antigravity", "codex": "codex", "omp": "omp"}[cli]
-    token = {"codex": "›", "agy": ">"}.get(cli, "❯")
-    i = next((n for n in reversed(range(len(lines))) if lines[n].startswith(token)), -1)
-    empty = ("›", "› Ask Codex to do anything") if cli == "codex" else (token,)
-    require(i > 0 and i + 1 < len(lines) and lines[i] in empty and
-            all(re.fullmatch("─{3,}", lines[n]) for n in (i - 1, i + 1)), "No verified empty prompt")
+    view = [*lines[:-3], "❯", *lines[-2:]] if prediction else lines
+    require(fail["empty_prompt"](app, view), "No verified empty prompt")
     require(not re.search(r"esc (?:dismiss|cancel)|enter (?:select|confirm)|sign in|trust this|allow this|"
                           r"do you want to proceed|queued|background task|是否信任|需要登录",
                           " ".join(lines[-12:]), re.I), "Prompt needs inspection")
@@ -220,7 +217,18 @@ def verify(deadline, row, bid, task, *, dispatch=False):
                 "Standby not released by watcher")
         require(fail["pin"](fail["standby"](deadline, sid, bid)) == row["standby_pin"], "Standby changed")
     else:
-        require(record["app"] == check_screen(row["cli"], lines, task), "Wrong application")
+        prediction = False
+        if task and row["cli"] == "omp" and len(lines) >= 4 and lines[-3].startswith("❯ "):
+            # shortcut: only OMP's verified muted style at the input start, until Rex exposes drafts.
+            args = '{"area":{"from":"cursor"},"trim":true,"format":"vt"}'
+            vt = json.loads(read(deadline, "block", "call", "-s", sid, "-b", bid, "format", args))["content"]
+            expected = "\x1b[0m\x1b[38;2;150;156;181m" + lines[-3][2:] + "\x1b[0m"
+            prediction = vt.partition("\n")[0].rstrip("\r") == expected
+        require(record["app"] == check_screen(row["cli"], lines, task, prediction=prediction), "Wrong application")
+    if row["cli"] == "omp" and record["state"] == "idle":
+        # OMP refreshes the startup download meter while the composer is empty.
+        meter = r"^(██ +v\d+\.\d+\.\d+ → v\d+\.\d+\.\d+) [━─]+ \d{1,3}%$"
+        lines = [re.sub(meter, r"\1", line) for line in lines]
     return record, lines
 
 

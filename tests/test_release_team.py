@@ -239,6 +239,62 @@ class LifecycleTests(RexFixture):
             with self.assertRaises(ValueError):
                 life.check_screen(cli, lines, "R1")
 
+    def test_cli_hints_and_titled_composer_reject_drafts_and_approvals(self):
+        samples = [
+            ("agy", ["────", "> Accept-edits mode: file edits auto-approved (shift+tab to cycle)", "────"]),
+            ("codex", ["Worked for 4s", "› Ask Codex to do anything", "GPT-6.3 Astra high · ~/repo",
+                       "← for agents · ? for shortcuts"]),
+            ("omp", ["────", "❯          \U000f0636 \U000f0312 to change thinking effort", "────"]),
+            ("omp", ["──── \U000f00ec CALC: Compute sum ─", "❯", "────"]),
+        ]
+        for cli, lines in samples:
+            life.check_screen(cli, lines, None)
+            for change in (["Allow this command?"] + lines, [lines[0], lines[1] + " draft", *lines[2:]],
+                           [*lines[:2], "draft", *lines[2:]], lines[:-1]):
+                with self.assertRaises(ValueError):
+                    life.check_screen(cli, change, None)
+
+    def test_idle_omp_meter_only_ignores_download_progress(self):
+        self.proc["name"] = self.status["owner"]["name"] = "omp"
+        self.status.update(app="omp", state="idle")
+        row = dict(self.proc, session=SID, cli="omp")
+
+        def sample(version, meter):
+            self.screen = f"██   v19.8.12 → {version} {meter}\n────\n❯\n────"
+            return life.verify(99, row, BID, None, dispatch=True)
+
+        first = sample("v19.8.14", "━━━─────── 34%")
+        self.assertEqual(first, sample("v19.8.14", "━━━━────── 35%"))
+        self.assertNotEqual(first, sample("v19.8.15", "━━━━────── 35%"))
+        self.assertNotEqual(first, sample("v19.8.14", "━━━━────── 35% extra"))
+
+    def test_omp_prediction_requires_full_muted_text_at_cursor_and_real_receipt(self):
+        self.proc["name"] = self.status["owner"]["name"] = "omp"
+        self.status["app"] = "omp"
+        row = dict(self.proc, session=SID, cli="omp")
+        self.screen = ("[R1 DONE] verdict\n[R1 DONE]\n2.3s · 508 tok this turn\n"
+                       "──── \U000f0a9a SUM: Calculate ─\n❯ Check again\n────\nstatus")
+        muted = "\x1b[0m\x1b[38;2;150;156;181mCheck again\x1b[0m\r\n"
+
+        def sample(vt):
+            def read(deadline, *args):
+                if args[-2] == "format":
+                    self.assertEqual(json.loads(args[-1])["area"], {"from": "cursor"})
+                    return json.dumps({"content": vt})
+                return self.rex(deadline, *args)
+            with patch.object(life, "read", read):
+                life.verify(99, row, BID, "R1")
+
+        sample(muted)
+        for vt in ("", muted.replace("150;156;181", "205;214;244"), muted.replace("Check ", "")):
+            with self.assertRaisesRegex(ValueError, "empty prompt"):
+                sample(vt)
+        with self.assertRaisesRegex(ValueError, "empty prompt"):
+            life.verify(99, row, BID, None, dispatch=True)
+        self.screen = self.screen.replace("R1 DONE", "R2 DONE")
+        with self.assertRaisesRegex(ValueError, "receipt"):
+            sample(muted)
+
     def test_invalid_policy_wrong_team_and_untracked_binding(self):
         self.mode("always")
         with self.assertRaisesRegex(ValueError, "lifecycle"):
