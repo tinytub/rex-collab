@@ -22,6 +22,8 @@
 
 最后一个成员按原策略退出后，脚本检查该 Session 没有未结束任务，两次核对完整 ID、原名、空窗口列表、空 Block 列表（含分离的 Block）及相同的 revision 后才关闭。Rex 没有条件关闭接口，检查与关闭之间仍可能有其他客户端写入。需要继续使用时提前用 `keep` 保留成员。
 
+如果只剩当前安装的看板浮层，脚本核对唯一窗口、浮层、Block 清单、前台 Python 进程和脚本路径，返回 `pending` 并保留 `session_pending` 登记。看板仍可查看。按 Q 退出看板后，按下方恢复流程用原团队和原 Block 执行 `recover`，经授权再用 `manual` 关闭空 Session。脚本不会自动退出看板或在后台轮询。其他窗口、分离的 Block 或同名但脚本不同的浮层仍按 `retained` 处理。
+
 分别查看返回值中的 `block:…` 和 `session:…`。Session 的 `closed` 表示关闭后已确认消失，`absent` 表示已不在，`retained` 表示保留，`pending` 和 `inspect` 需要按下方恢复流程核实。没有 Session 结果时不要根据 Block 结果推断 Session 已关闭。
 
 下列命令分别展示各动作，不能按顺序批量执行。变量取自对应团队的真实返回值。多个目标可重复传入选项，候补不存在时省略对应参数。

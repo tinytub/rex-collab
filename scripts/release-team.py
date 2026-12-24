@@ -327,17 +327,36 @@ def release(row, bid, task, action, save):
     return "closed"
 
 
+def board_only(deadline, sid, windows, blocks):
+    if len(windows) != 1 or len(blocks) != 1:
+        return False
+    visible = [(layer["kind"], block) for layer in windows[0]["layers"] for block in layer["blocks"]]
+    if len(visible) != 1:
+        return False
+    kind, block = visible[0]
+    if (kind != "floating" or block["label"] != "rex-collab-board"
+            or block["block_id"] != blocks[0]["block_id"]):
+        return False
+    proc = process(deadline, sid, full_id(block["block_id"], "block"))
+    if not proc or not re.fullmatch(r"python[0-9.]*", proc["name"], re.I) or not proc.get("script"):
+        return False
+    script = Path(proc["script"])
+    return script.is_absolute() and script.resolve() == Path(__file__).with_name("board.py").resolve()
+
+
 def empty_revision(deadline, row):
     sid = row["session"]
     view = session_view(deadline, sid)
     if view is None:
         return "absent"
-    if (view.get("label") != row["session_label"] or view.get("windows", []) != []
-            or view.get("active_window_id")):
+    if view.get("label") != row["session_label"]:
         return "retained"
-    # Layout alone misses detached blocks.
-    listing = json.loads(read(deadline, "block", "ls", "-s", sid, "--json"))
-    if listing.get("blocks") != []:
+    # Layout alone misses detached blocks. Never close or send input to a board.
+    blocks = json.loads(read(deadline, "block", "ls", "-s", sid, "--json"))["blocks"]
+    windows = view.get("windows", [])
+    if windows and board_only(deadline, sid, windows, blocks):
+        return "pending"
+    if windows != [] or view.get("active_window_id") or blocks != []:
         return "retained"
     require(type(view.get("revision")) is int, "Missing session revision")
     return view["revision"]
@@ -351,7 +370,7 @@ def finish_session(row, action, state, save):
         return revision
     # Recovery only observes. Reconcile an uncertain kill before any manual retry.
     require(row["state"] != "session_exiting" or action == "recover", "Recover the session first")
-    if action != "manual" and state != "closed":
+    if revision == "pending" or (action != "manual" and state != "closed"):
         return "pending"
     tasks, _ = load_records("tasks.json")
     if any(t["session"] == sid for t in open_tasks(tasks)):
@@ -361,8 +380,9 @@ def finish_session(row, action, state, save):
     row["state"] = "session_exiting"
     save()
     # Rex has no conditional destroy. Recheck under the registry lock just before kill.
-    if empty_revision(deadline, row) != revision:
-        return "retained"
+    current = empty_revision(deadline, row)
+    if current != revision:
+        return "pending" if current == "pending" else "retained"
     read(deadline, "session", "kill", sid)
     require(session_view(deadline, sid) is None, "Session exit unconfirmed")
     return "closed"

@@ -106,6 +106,7 @@ class SessionTests(RexFixture):
         self.view["revision"] = 1
         self.kills = 0
         self.detached = []
+        self.after_exit = []
         self.vanish = True
         self.setup = life.Setup(self.endpoint, False)
         with patch.dict(team.lifecycle, Setup=lambda *args: self.setup), \
@@ -128,7 +129,7 @@ class SessionTests(RexFixture):
             return json.dumps(dict(blocks=self.detached))
         value = super().rex(deadline, *args)
         if args[0] == "send":
-            self.view["windows"] = []
+            self.view["windows"] = self.after_exit
         return value
 
     def test_release_dedicated_session_once_and_audit(self):
@@ -170,6 +171,52 @@ class SessionTests(RexFixture):
         self.view["label"] = "renamed"
         self.assertEqual(self.invoke("complete", *TICKET)[SID], "retained")
         self.assertEqual(self.kills, 0)
+
+    def add_board(self):
+        board = dict(block_id=OLD, label="rex-collab-board")
+        self.after_exit = [dict(layers=[dict(kind="tiled", blocks=[]), dict(kind="floating", blocks=[board])])]
+        self.detached.append(board)
+        proc = dict(name="Python", script=str(Path(life.__file__).with_name("board.py")))
+        original = life.process
+
+        def process(deadline, sid, bid):
+            return proc if bid == OLD else original(deadline, sid, bid)
+
+        self.enterContext(patch.object(life, "process", process))
+        return proc
+
+    def test_only_board_defers_cleanup_through_recovery(self):
+        self.add_board()
+        self.assertEqual(self.invoke("complete", *TICKET), {BID: "closed", SID: "pending"})
+        self.assertEqual(self.invoke("list")[0]["state"], "session_pending")
+        self.assertEqual(self.invoke("recover", "--block", BID)[SID], "pending")
+        self.assertEqual(self.invoke("manual", "--block", BID)[SID], "pending")
+        self.assertEqual(self.kills, 0)
+        self.view["windows"] = []
+        self.detached.clear()
+        self.assertEqual(self.invoke("recover", "--block", BID)[SID], "pending")
+        self.assertEqual(self.invoke("manual", "--block", BID)[SID], "closed")
+        self.assertEqual(self.sent, [BID])
+        self.assertEqual(self.kills, 1)
+        self.assertEqual(self.invoke("list"), [])
+
+    def test_board_label_does_not_preserve_authority_over_other_scripts(self):
+        self.add_board()["script"] = "/other/scripts/board.py"
+        self.assertEqual(self.invoke("complete", *TICKET)[SID], "retained")
+        self.assertEqual(self.invoke("list"), [])
+        self.assertEqual(self.kills, 0)
+
+    def test_board_with_detached_block_revokes_authority(self):
+        self.add_board()
+        self.detached.append(dict(block_id="other"))
+        self.assertEqual(self.invoke("complete", *TICKET)[SID], "retained")
+        self.assertEqual(self.invoke("list"), [])
+
+    def test_board_arriving_on_final_recheck_defers_cleanup(self):
+        with patch.object(life, "empty_revision", side_effect=[2, "pending"]):
+            self.assertEqual(self.invoke("complete", *TICKET)[SID], "pending")
+        self.assertEqual(self.kills, 0)
+        self.assertEqual(self.invoke("list")[0]["state"], "session_pending")
 
     def test_changed_revision_aborts_destroy(self):
         with patch.object(life, "empty_revision", side_effect=[2, 4]):
