@@ -406,6 +406,21 @@ class LifecycleTests(RexFixture):
         self.assertNotEqual(first, sample("v19.8.15", "━━━━────── 35%"))
         self.assertNotEqual(first, sample("v19.8.14", "━━━━────── 35% extra"))
 
+    def test_omp_recap_filter_never_hides_prompt_or_screen_changes(self):
+        self.proc["name"] = self.status["owner"]["name"] = "omp"
+        self.status["app"] = "omp"
+        row = dict(self.proc, session=SID, cli="omp")
+        italic = "\x1b[0m\x1b[3m\x1b[38;2;150;156;181m"
+
+        def sample(continuation):
+            self.screen = ("[R1 DONE] verified\n[R1 DONE]\n3s · 1K tok this turn\n"
+                           f"{italic}※ recap: checked\n{italic}{continuation}\n────\n❯\n────\nstatus")
+            return life.verify(99, row, BID, "R1")
+
+        with self.assertRaisesRegex(ValueError, "Prompt needs inspection"):
+            sample("queued")
+        self.assertNotEqual(sample("first"), sample("second"))
+
     def test_omp_prediction_requires_full_muted_text_at_cursor_and_real_receipt(self):
         self.proc["name"] = self.status["owner"]["name"] = "omp"
         self.status["app"] = "omp"

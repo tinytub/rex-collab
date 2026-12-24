@@ -218,7 +218,7 @@ def present(deadline, row, bid):
     return True
 
 
-def check_screen(cli, lines, task, *, prediction=False):
+def check_screen(cli, lines, task, *, prediction=False, omp_screen=None):
     app = {"claude": "claude-code", "agy": "antigravity", "codex": "codex", "omp": "omp"}[cli]
     view = [*lines[:-3], "❯", *lines[-2:]] if prediction else lines
     require(fail["empty_prompt"](app, view), "No verified empty prompt")
@@ -226,6 +226,8 @@ def check_screen(cli, lines, task, *, prediction=False):
                           r"do you want to proceed|queued|background task|是否信任|需要登录",
                           " ".join(lines[-12:]), re.I), "Prompt needs inspection")
     if task:
+        if omp_screen is not None:
+            lines = list(helpers["omp_lines"](omp_screen))
         receipt = (helpers["omp_receipt"](lines, task) if cli == "omp"
                    else helpers["receipt"](lines[-100:], task, app))
         require(receipt == "report", "Missing current receipt")
@@ -250,7 +252,12 @@ def verify(deadline, row, bid, task, *, dispatch=False):
         require(record["state"] in ("idle", "done"), "Worker not ready")
     else:
         require(record["state"] == ("done" if task else "idle"), "Not ready for release")
-    lines = fail["screen"](deadline, sid, bid)
+    omp_screen = None
+    if task and row["cli"] == "omp":
+        omp_screen = read(deadline, "capture", "-s", sid, "-b", bid, "--trim", "--unwrap", "--format", "vt")
+        lines = helpers["plain_lines"](omp_screen)
+    else:
+        lines = fail["screen"](deadline, sid, bid)
     if "standby_pin" in row:
         events = Path(row["events"]).read_text().splitlines()
         require(not task and events and json.loads(events[-1])["state"] == "no_handoff",
@@ -264,12 +271,13 @@ def verify(deadline, row, bid, task, *, dispatch=False):
             vt = json.loads(read(deadline, "block", "call", "-s", sid, "-b", bid, "format", args))["content"]
             expected = "\x1b[0m\x1b[38;2;150;156;181m" + lines[-3][2:] + "\x1b[0m"
             prediction = vt.partition("\n")[0].rstrip("\r") == expected
-        require(record["app"] == check_screen(row["cli"], lines, task, prediction=prediction), "Wrong application")
+        app = check_screen(row["cli"], lines, task, prediction=prediction, omp_screen=omp_screen)
+        require(record["app"] == app, "Wrong application")
     if row["cli"] == "omp" and record["state"] == "idle":
         # OMP refreshes the startup download meter while the composer is empty.
         meter = r"^(██ +v\d+\.\d+\.\d+ → v\d+\.\d+\.\d+) [━─]+ \d{1,3}%$"
         lines = [re.sub(meter, r"\1", line) for line in lines]
-    return record, lines
+    return record, omp_screen if omp_screen is not None else lines
 
 
 def check_policy(row, action):
