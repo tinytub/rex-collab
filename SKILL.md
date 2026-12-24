@@ -1,6 +1,6 @@
 ---
 name: rex-collab
-description: Coordinate Rex agents and host-native subagents. For authorized team reviews, start or reuse reviewers and dispatch before reading project files or running tests. 通过 Rex 协调 Codex Desktop、Codex CLI、Antigravity CLI (agy) 和 Claude Code (CC)。用于原生 Subagent 与 Rex Agent 混合组队、按需规划、角色偏好、自然语言一键组队、在当前 Session 自动补齐 Pane 或 Window、跨 Session 收发、查看其他 Agent 进度、跨窗格提问与回报、任务交接、AGY 配额耗尽时被动故障转移（failover）、独立评审、讨论分歧和并行派发。普通终端操作用官方 rex。仅查看状态时不发送输入。
+description: Coordinate Rex agents and host-native subagents. For authorized team reviews, start or reuse reviewers and dispatch before reading project files or running tests. 通过 Rex 协调 Codex Desktop、Codex CLI、Antigravity CLI (agy)、OMP (omp) 和 Claude Code (CC)。用于原生 Subagent 与 Rex Agent 混合组队、按需规划、角色偏好、自然语言一键组队、在当前 Session 自动补齐 Pane 或 Window、跨 Session 收发、查看其他 Agent 进度、跨窗格提问与回报、任务交接、AGY 配额耗尽时被动故障转移（failover）、独立评审、讨论分歧和并行派发。普通终端操作用官方 rex。仅查看状态时不发送输入。
 ---
 
 # Rex 跨 Agent 协作
@@ -18,6 +18,8 @@ description: Coordinate Rex agents and host-native subagents. For authorized tea
 - 派发前逐项明确一个可交付成果、可独立验证的检查、唯一写入责任人和依赖。范围跨方案、实现、验证或文档且相互依赖时先定契约，再按成果分轮。相同测试只指定一人负责，主控核对证据和集成结果。无法独立验收的小改动由主控完成，保留用户点名的协作。
 - “各自独立、交叉、全量双审”用 `independent`，同一完整范围，各自取证。“全面检查”默认 `complementary`，主控列覆盖项并按风险分开，自己核对接口和遗漏。“复查修复”用 `incremental`，按原问题编号、变化文件及受影响调用方验证。方案比较先独立再汇总。实现和验收分轮、分人。混合清单按[评审协议](references/roster.md)填写 `review`。
 - 同仓 Git 代码评审派发前从仓库根记录基线，混合用 `roster.py plan --native --snapshot`，纯 Rex（含下方快速路径）用 `roster.py snapshot` 保留返回值，验收前原样送入 `roster.py drift` 的 stdin。仅保留本地元数据。对变更路径及关联契约重新派发新票复核，HEAD 改变则重新确认完整范围。复用未受影响的已验证证据。严格要求版本不变时用隔离快照。多仓分别核对，快照失败需说明并手动验证，禁止假设基线未变。
+- **交付语义**。涉及接口、跨版本兼容、部署或迁移时，派发前从权威契约提取可验证的关键结论，例如升级顺序、回滚前提、租户边界及错误处理。按[清单协议](references/roster.md)给对应成员加 `criteria`，只发送问题、可选短码和取证要求，独立评审不发送标准答案。主控逐项核对原始依据和实际回复，发现表述与短码矛盾、漏项或依据变化时保留缺口并复核，测试全过也不能放行。开放问题不强行预设答案。
+- **OMP**。用 `--member dev worker omp "$repo"`，保留客户端默认模型和压缩配置。只在 Rex 能提供匹配的前台 OMP 状态时自动观察，缺状态或终端格式不符则人工核实。任务第一行以 `[任务号] ` 起始，最终结论以 `[任务号 DONE] 结论` 开始，末行单独重复标记，受阻或失败同理。只在原窗格回复。建议输入、进度和工具输出都不能验收。OMP 不作 AGY 自动候补。票号抄错时先核对原窗格、当前轮次和身份，确认已结束后仅要求按原票重报结论，禁止模糊匹配或擅自改号。
 
 ## 先判断是否需要规划
 
@@ -100,7 +102,7 @@ rex capture -s "$target" -b "$target" --trim --unwrap | awk 'NF' | tail -12
 | 方案已定的单仓开发、修复、补测试（team） | dev 窗口，Claude Code 实现，Codex 评审 | 实现交付后再评审，避免读到半成品 |
 | 多仓或多个独立交付物（project） | 按需建 design、implementation、verification 窗口。按需规划，每个独立写入范围一个执行者，另设独立验收 | 先对齐契约，按依赖并行，最后验收。省掉当前主控已承担的角色 |
 
-多仓只读评审仍选 review。简单任务按需缩到一个执行者。Rex 成员默认从已安装的 agy、claude、codex 中选，同等条件优先与主控不同的 CLI，遵守用户排除项。缺少指定成员时报告，不私自替换。只有组队意图而无任务时用 team 待命，不凭空发任务。
+多仓只读评审仍选 review。简单任务按需缩到一个执行者。Rex 成员默认从已安装的 agy、claude、codex、omp 中选，同等条件优先与主控不同的 CLI，遵守用户排除项。缺少指定成员时报告，不私自替换。只有组队意图而无任务时用 team 待命，不凭空发任务。
 
 ### 先组队，再开展各自业务
 
@@ -162,6 +164,8 @@ python3 "$skill_dir/scripts/wait-team.py" --session "$sid" --report "$a" "$task_
 
 - 逐行 JSON 事件后输出最终汇总。各窗格独立计时，从本次等待开始，轮询间隔 1–5 秒。`progress` 出现立即读回核实并处理不冲突的工作，原调用继续等。原生使用宿主中间消息和最终回执。宿主不能流式接收时按关键成果分轮。
 - `running` 表示仍在工作，`pending` 表示证据不足。`stalled` 只表示连续约 180 秒没看到新编号（`--stall-after` 可调）。核对现场，继续观察，不打断、不重发、不触发接管。`waiting_input` 交用户，`failed`、`blocked` 或 `inspect` 核实原因。转移写任务前确认原执行者已停止、核对实际 diff 和归属。只有最终 `report` 可进入成功验收。
+
+- `repeated_work` 仅提示同一可见操作重复至少三次。检查是否在读同一范围、是否有新的修改或失败、是否丢失约束。仍有新证据就继续。无新增成果时在可安全交互的轮次要求回报当前产物、未决项和下一项验证，必要时缩小范围或分轮交接。不得向忙碌成员插入输入。对原生或折叠输出按宿主可见事件人工核对。没有提示也不能排除循环。重复、压缩或超时均不授权中断、重派或接管。
 
 ## 选择回传方式
 

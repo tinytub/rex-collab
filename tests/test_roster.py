@@ -17,8 +17,11 @@ def wave(mode="auto"):
                         for name in ("api", "model")]}
 
 
-def bound():
-    team = plan(wave(), native=True)
+def bound(criteria=None):
+    data = wave()
+    if criteria is not None:
+        data["members"][0]["criteria"] = criteria
+    team = plan(data, native=True)
     api, model = team["members"]
     api.update(session="session:11111111-1111-1111-1111-111111111111",
                member="block:22222222-2222-2222-2222-222222222222")
@@ -216,6 +219,42 @@ class ReviewTests(unittest.TestCase):
         data["members"][0]["writes"] = ["src"]
         with self.assertRaisesRegex(ValueError, "read-only"):
             plan(data, True)
+
+    def test_semantic_answers_and_independent_evidence_are_both_required(self):
+        criteria = {"rollout": "ui_first", "rollback": "api_first"}
+        data = bound(criteria)
+        report, other = data["reports"]
+        ticket = report["task"]
+        checks = data["checks"] = {other["task"]: "tests verified"}
+        self.assertEqual(reconcile(data)["states"][ticket], "needs_review")
+        report["answers"] = dict(criteria, rollout="api_first")
+        checks[ticket] = {"rollout": "Old UI subtracts null", "rollback": "API restores old shape"}
+        result = reconcile(data)
+        self.assertFalse(result["accepted"])
+        self.assertEqual(result["missing_or_mismatched"], {ticket: ["rollout"]})
+        self.assertNotIn("ui_first", json.dumps(result))
+        report["answers"]["rollout"] = "ui_first"
+        checks[ticket]["rollback"] = "  "
+        self.assertFalse(reconcile(data)["accepted"])
+        checks[ticket]["rollback"] = "API restores old shape"
+        self.assertTrue(reconcile(data)["accepted"])
+        data["members"][0]["criteria"]["rollout"] = "api_first"
+        with self.assertRaisesRegex(ValueError, "contract"):
+            reconcile(data)
+
+    def test_semantic_contract_rejects_malformed_or_unknown_checks(self):
+        for criteria in ({}, [], {"release": " "}, {"": "first"}):
+            with self.assertRaises(ValueError):
+                bound(criteria)
+        data = bound({"rollout": "ui_first"})
+        task = data["members"][0]["task"]
+        for check in ("verified", {"wrong": "ok"}):
+            data["checks"] = {task: check}
+            with self.assertRaisesRegex(ValueError, "criteria"):
+                reconcile(data)
+        data["checks"] = {}
+        data["reports"][0]["status"] = "BLOCKED"
+        self.assertEqual(reconcile(data)["states"][task], "blocked")
 
     def test_progress_cannot_pass_as_a_final_receipt(self):
         data = bound()

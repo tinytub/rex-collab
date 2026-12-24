@@ -2,7 +2,7 @@
 
 English · [简体中文](README.zh-CN.md)
 
-Coordinate Antigravity CLI (AGY), Claude Code and Codex CLI in [Rex](https://www.superlogical.com/rex/docs/automate/agent-skill) from your current conversation, including Codex Desktop. **The caller stays in charge.** Reuse agents already working on the project and start only the ones you need.
+Coordinate Antigravity CLI (AGY), Claude Code, OMP and Codex CLI in [Rex](https://www.superlogical.com/rex/docs/automate/agent-skill) from your current conversation, including Codex Desktop. **The caller stays in charge.** Reuse agents already working on the project and start only the ones you need.
 
 ![AGY adds Claude Code and Codex CLI in two panes, then verifies their independent findings.](assets/review-en.gif)
 
@@ -17,7 +17,7 @@ This unofficial skill uses the official `rex` skill for terminal operations. It 
 ## Install
 
 1. Start Rex. The coordinator needs `rex` and Python 3. The helper uses the standard library and connects to a local Rex Server over a Unix socket.
-2. Install and sign in to the CLIs you want to launch. Their executables (`agy`, `claude`, `codex`) must be on the coordinator’s PATH.
+2. Install and sign in to the CLIs you want to launch. Their executables (`agy`, `claude`, `codex`, `omp`) must be on the coordinator’s PATH.
 3. Check `rex skill status`. If needed, follow the [official setup guide](https://www.superlogical.com/rex/docs/automate/agent-skill) and run `rex skill setup` to configure the official skill and hooks. If your client cannot see that skill, `rex __internal skill` prints the local guide.
 
 With Node.js and npx installed, run the following for your user account. Keep only the clients you use after `-a`. Skip this step if another tool already manages rex-collab.
@@ -61,6 +61,14 @@ Ask for **independent reviews** to give everyone the same full scope. A broad ch
 Long reviews can return `[ID PROGRESS] 1 evidence and remaining work` before a final verdict. Increment the number for each update. Add `--follow --timeout 900` to the report command below to stream JSON events with adaptive polling. After 180 seconds without a new checkpoint, `stalled` prompts inspection while observation continues. Silence never authorizes takeover. Only a verified final report counts.
 
 For a single Git repository, run `roster.py plan --native --snapshot` at its root. The final check flags changes to HEAD, staged, unstaged and non-ignored untracked files. Recheck affected code with fresh tickets. This detects drift between observations and cannot freeze a workspace. See the [review protocol](references/roster.md).
+
+## OMP and handoff checks
+
+Ask for OMP by name or use `--member dev worker omp "$repo"`. The helper launches the installed CLI with its defaults. OMP can be selected in role preferences. AGY standby selection is unchanged. For automatic observation, OMP must report its foreground state to Rex. Use a short verdict with a standalone final receipt. Verify the pane manually if the turn timer or the receipt is missing.
+
+For changes with a known compatibility contract, assign [delivery criteria](references/roster.md) before dispatch. Check the member's answers against independent evidence for each item, including rollout and rollback order. Missing or conflicting answers block acceptance.
+
+In follow mode, `repeated_work` flags three matching visible reads, test runs or compactions without an intervening visible edit or checkpoint. It never interrupts a worker. Folded output, different themes or a scrolled terminal can hide repetitions. Verify progress before intervening.
 
 ## Planning and role preferences
 

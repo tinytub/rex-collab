@@ -15,7 +15,7 @@ import sys
 full_id = runpy.run_path(str(Path(__file__).with_name("wait-team.py")))["full_id"]
 MODES = ("auto", "rex-only", "hybrid")
 DUTIES = ("planner", "implementer", "reviewer")
-CLI = {"agy": "agy", "claude-code": "claude", "claude": "claude", "codex": "codex"}
+CLI = {"omp": "omp", "agy": "agy", "claude-code": "claude", "claude": "claude", "codex": "codex"}
 
 
 def snapshot():
@@ -242,6 +242,15 @@ def validate(team, *, bound=False):
 
     for member in members:
         terms = {k: member[k] for k in ("role", "via", "scope", "check", "writes")}
+        if "criteria" in member:
+            criteria = member["criteria"]
+            if not isinstance(criteria, dict) or not criteria:
+                raise ValueError("Expected named delivery criteria")
+            for key in criteria:
+                if not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", key):
+                    raise ValueError("Invalid delivery criterion name")
+                required(criteria, key)
+            terms["criteria"] = criteria
         if "duty" in member:
             terms["duty"] = member["duty"]
         if "review" in team:
@@ -324,6 +333,7 @@ def reconcile(team):
             raise ValueError("Duplicate receipt")
         reports[task] = report
     states = {}
+    gaps = {}
     rows = list(team["members"])
     watch = team.get("failover", {})
     if "previous" in watch and watch["role"] == "lead":
@@ -340,17 +350,34 @@ def reconcile(team):
             if status not in ("DONE", "BLOCKED"):
                 raise ValueError("Expected DONE or BLOCKED")
             state = "blocked" if status == "BLOCKED" else "reported"
-            if status == "DONE" and task in checks:
+            if status == "DONE" and "criteria" in member:
+                criteria = member["criteria"]
+                answers = report.get("answers", {})
+                evidence = checks.get(task, {})
+                for fields in (answers, evidence):
+                    if not isinstance(fields, dict) or fields.keys() - criteria.keys():
+                        raise ValueError("Expected only the assigned delivery criteria")
+                missing = [k for k, value in criteria.items()
+                           if answers.get(k) != value or not isinstance(evidence.get(k), str)
+                           or not evidence[k].strip()]
+                if missing:
+                    gaps[task] = missing
+                    state = "needs_review"
+                else:
+                    state = "accepted"
+            elif status == "DONE" and task in checks:
                 required(checks, task)
                 state = "accepted"
         states[task] = state
     if reports:
         raise ValueError("Receipt for unknown task")
-    if any(states.get(task) != "accepted" for task in checks):
+    if any(states.get(task) not in ("accepted", "needs_review") for task in checks):
         raise ValueError("Cannot verify an unknown, blocked or missing receipt")
     changes = drift(team["snapshot"]) if "snapshot" in team else {}
     if changes:
         states = {k: "stale" if v == "accepted" else v for k, v in states.items()}
+    if gaps:
+        changes["missing_or_mismatched"] = gaps
     return {"states": states, "accepted": all(s == "accepted" for s in states.values()), **changes}
 
 

@@ -47,6 +47,21 @@ class RexTeamTests(unittest.TestCase):
         self.assertEqual(split["after"]["block"]["options"]["cwd"], str(Path.cwd().parent))
         self.assertEqual(verify["layout"]["block"]["options"]["command"], ["/bin/codex"])
 
+    def test_omp_keeps_default_command_and_supports_reuse_and_exclusion(self):
+        args = ["--member", "dev", "worker", "omp", "."]
+        preview = self.invoke("backup", "--preview", *args)
+        options = preview["initial_windows"][0]["layout"]["block"]["options"]
+        self.assertEqual(options["command"], ["/bin/omp"])
+        with self.assertRaisesRegex(ValueError, "excluded"):
+            self.invoke("backup", "--exclude", "omp", *args)
+        self.rex.assert_not_called()
+        self.rex.side_effect = [identity, snapshot("worker"),
+                                {"foreground": {"name": "omp", "cwd": os.getcwd()}},
+                                snapshot("worker")]
+        result = self.invoke("--session", "session:test", *args)
+        self.assertEqual(result["added"], [])
+        self.assertEqual(result["blocks"]["worker"], "block:worker")
+
     def test_duplicate_session_never_creates_or_sends(self):
         self.rex.side_effect = [identity, {"sessions": [snapshot()]}]
         with self.assertRaisesRegex(ValueError, "Session exists"):

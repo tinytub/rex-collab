@@ -14,7 +14,7 @@ from uuid import uuid4
 
 
 failover = runpy.run_path(str(Path(__file__).with_name("failover.py")))
-APP_NAMES = {"agy": "antigravity", "claude": "claude-code", "codex": "codex"}
+APP_NAMES = {"omp": "omp", "agy": "antigravity", "claude": "claude-code", "codex": "codex"}
 
 
 def layout(blocks, direction="horizontal"):
@@ -36,7 +36,7 @@ def member_groups(members):
         if role in roles:
             raise ValueError(f"Duplicate role: {role}")
         roles.add(role)
-        if agent not in ("agy", "claude", "codex"):
+        if agent not in APP_NAMES:
             raise ValueError(f"Unsupported agent: {agent}")
         executable = shutil.which(agent)
         if not executable:

@@ -2,7 +2,7 @@
 
 [English](README.md) · 简体中文
 
-让当前对话在 [Rex](https://www.superlogical.com/rex/docs/automate/agent-skill) 里组队，协调 Antigravity CLI（AGY）、Claude Code（CC）和 Codex CLI。你也可以从 Codex Desktop 发起协作。**谁发起，谁主控。已有成员优先复用，缺谁补谁。**
+让当前对话在 [Rex](https://www.superlogical.com/rex/docs/automate/agent-skill) 里组队，协调 Antigravity CLI（AGY）、Claude Code（CC）、OMP 和 Codex CLI。你也可以从 Codex Desktop 发起协作。**谁发起，谁主控。已有成员优先复用，缺谁补谁。**
 
 ![AGY 在右侧补齐 Claude Code 和 Codex CLI，分别只读评审，再由 AGY 核对两份结果。](assets/review-zh.gif)
 
@@ -17,7 +17,7 @@
 ## 安装
 
 1. 启动 Rex，确保主控能运行 `rex` 和 Python 3。组队脚本只用 Python 标准库，通过本机 Unix socket 连接 Rex Server，不支持在远端服务器上启动成员。
-2. 在本机安装并登录要用的 CLI。启动成员时，主控需要能在 PATH 中找到对应的 `agy`、`claude` 或 `codex`。
+2. 在本机安装并登录要用的 CLI。启动成员时，主控需要能在 PATH 中找到对应的 `agy`、`claude`、`omp` 或 `codex`。
 3. 用 `rex skill status` 检查官方 Skill。尚未配置时，按 [Rex 官方指南](https://www.superlogical.com/rex/docs/automate/agent-skill) 运行 `rex skill setup`，核对要安装的 Skill 和 hooks。客户端未列出官方 Skill 时，可用 `rex __internal skill` 读取本机指南。
 
 用 Node.js 自带的 npx 安装到当前用户。只使用部分客户端时，保留相应的 `-a` 参数值。先检查同名安装，已由其他工具管理时跳过此步。
@@ -61,6 +61,14 @@ Desktop 在 Rex 外没有可接收回信的终端。执行者把带任务号的�
 长评审可先回报 `[ID PROGRESS] 1 证据和剩余范围`，后续递增序号。下方收集报告的命令加 `--follow --timeout 900` 可用自适应轮询持续输出 JSON 事件。连续 180 秒未看到新进度时，`stalled` 提醒主控检查，观察继续。静默不触发接管，只有核实后的最终报告才能验收。
 
 同仓评审在 Git 根目录使用 `roster.py plan --native --snapshot`。验收时检查 HEAD、暂存、未暂存和未忽略的未跟踪文件。发生变化后用新票复核受影响代码。指纹仅比较两个时点，无法冻结工作区。详见[评审协议](references/roster.md)。
+
+## OMP 与交付验收
+
+点名 OMP 或使用 `--member dev worker omp "$repo"`，沿用原有模型和压缩配置。角色偏好可选 `omp`，AGY 自动候补保持不变。自动观察依赖 OMP 向 Rex 提供前台状态。用简短结论和独立末行回执，缺少结束计时行或回执时人工读回。
+
+涉及兼容性时可在派发前指定[交付验收项](references/roster.md)，逐项比对成员答案与主控独立证据。例如测试通过但发布顺序错误时，验收仍会被拦截。
+
+持续观察模式在可见记录中发现三次相同读取、测试或压缩，且中间未看到编辑或进度时，提示 `repeated_work`。它不会中断成员。折叠输出、终端主题和滚屏可能影响识别，需结合实际产物判断。
 
 ## 按需规划与角色偏好
 

@@ -171,3 +171,60 @@ class WaitTests(unittest.TestCase):
             self.read.side_effect = [json.dumps({"records": [primary, child]}),
                                      "⏺ [R42 DONE] verified", '{"foreground":{"pid":1}}']
             self.assertEqual(team.observe(sid, a, "R42", 99, follow=True), expected)
+
+    def test_omp_uses_completed_turn_not_composer_or_prompt_echo(self):
+        reply = "[R42] review\n[R42 PROGRESS] 1 read file\n[R42 DONE] verdict\n[R42 DONE]"
+        footer = "\n\uf017 15.7s · 18K tok this turn\n─────\n❯ suggested next task\n─────\nmodel"
+        def sample(text, state="done", name="omp"):
+            record = {"state": state, "app": "omp", "owner": {"pid": 11}}
+            self.read.side_effect = [json.dumps({"records": [record]}), text,
+                                     json.dumps({"foreground": {"pid": 11, "name": name}})]
+            return team.observe(sid, a, "R42", 99, follow=True)
+        self.assertEqual(sample(reply + footer), "report")
+        speed = footer.replace("\n─────", "\n\uf0e4 47.3 tok/s\n─────", 1)
+        self.assertEqual(sample(reply + speed), "report")
+        for cost in ("$0.01", "<$0.01"):
+            self.assertEqual(sample(reply + speed.replace("tok this", f"tok · {cost} this")), "report")
+        self.assertEqual(sample(reply + speed.replace("tok/s", "tok/")), "report")
+        self.assertEqual(sample(reply.replace("verdict", "verdict\n" + "line\n" * 140) + footer), "report")
+        self.assertEqual(sample(reply + footer, "working"), 1)
+        self.assertEqual(sample(reply + footer, name="sh"), "inspect")
+        self.assertEqual(sample(reply + footer, "blocked"), "waiting_input")
+        self.assertEqual(sample(reply + footer, "error"), "failed")
+        for text in (reply, reply + footer + "\n[R43] new request" + footer,
+                     "[R42] reply with [R42 DONE] and repeat\n[R42 DONE]" + footer,
+                     "[R42 DONE] text" + footer, reply.replace("R42", "R41") + footer):
+            self.assertEqual(sample(text), "pending")
+        for tag in ("BLOCKED", "FAILED"):
+            self.assertEqual(sample(reply.replace("DONE", tag) + footer), tag.lower())
+
+    def test_repeat_is_per_turn_and_cleared_by_edits_and_progress(self):
+        read = "\uf00c Read private.py"
+        self.assertEqual(team.repeated_work([read, read, read], "A", "omp"), "read")
+        for split in ("[A PROGRESS] 1 result", "\uf00c Edit a.py", "[A] another task"):
+            self.assertIsNone(team.repeated_work([read, read, split, read], "A", "omp"))
+        self.assertIsNone(team.repeated_work(["⏺ Read 3 files"] * 3, "A", "claude-code"))
+        self.assertEqual(team.repeated_work(["⏺ Bash(go test ./...)"] * 3, "A", "claude-code"), "test")
+        self.assertEqual(team.repeated_work(["✓ SnapCompact"] * 3, "A", "omp"), "compact")
+
+    def test_repeat_hint_does_not_recount_polls_leak_or_end_the_wait(self):
+        events = []
+        def frame(state, text):
+            return [json.dumps({"records": [{"app": "omp", "owner": {"pid": 1}, "state": state}]}),
+                    text, '{"foreground":{"pid":1,"name":"omp"}}']
+        read = "\uf00c Read private.py\n"
+        for count in (1, 3):
+            events.clear()
+            self.read.side_effect = frame("working", read * count) * 4 + frame(
+                "done", "[A DONE] verified\n[A DONE]\n1s · 2K tok this turn")
+            with patch.object(team.time, "sleep"):
+                status, results = team.wait(sid, {a:"A"}, 10, emit=events.append)
+            self.assertEqual((status, results[a]["state"]), ("observed", "report"))
+            self.assertEqual(sum(x["state"] == "repeated_work" for x in events), int(count == 3))
+            self.assertNotIn("private", json.dumps(events))
+
+    def test_omp_mistyped_reply_is_never_accepted_or_confused_with_an_older_turn(self):
+        tail = ["[R42] review", "[R4 DONE] verdict", "[R4 DONE]", "3s · 1K tok this turn"]
+        self.assertEqual(team.omp_receipt(tail, "R42"), "inspect")
+        self.assertEqual(team.omp_receipt(tail, "R4"), "pending")
+        self.assertEqual(team.omp_receipt(tail, "R43"), "pending")

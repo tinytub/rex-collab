@@ -26,6 +26,16 @@ class PreferenceTests(unittest.TestCase):
         self.config.write_text('[preferences]\nplanner=["agy","codex","claude-code"]\n'
                                'implementer=["claude-code","codex"]\nreviewer=["codex","claude-code"]\n')
 
+    def test_omp_preference_and_exclusion(self):
+        self.config.write_text('[preferences]\nimplementer=["omp","claude-code"]\n')
+        self.assertEqual(plan(wave("implementer"))["members"][0]["agent"], "omp")
+        data = wave("implementer", exclude=["omp"])
+        self.assertEqual(plan(data)["members"][0]["agent"], "claude")
+        data = wave("reviewer", exclude=["omp"])
+        data["members"][0]["agent"] = "omp"
+        with self.assertRaisesRegex(ValueError, "permitted"):
+            plan(data)
+
     def test_planner_is_selected_without_launch_or_failover(self):
         with patch("subprocess.run") as run:
             row = plan(wave("planner", planning={"complex": True}))["members"][0]

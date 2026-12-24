@@ -27,7 +27,7 @@ JSON
 主控理解自然语言，按阶段提交一轮可并行的分工，用户无需填写参数。角色名 `role` 保持唯一，职责 `duty` 可重复，取 `planner`、`implementer` 或 `reviewer`，独立取证可不填。已核实的复用成员和用户点名的 CLI 填 `agent`，这会固定 Rex 通道。原生任务用 `via: native`。
 
 - 开发任务可传 `planning`。其中 `complex` 表示存在未决设计或复杂依赖，`ready` 表示现有计划仍有效，`requested` 表示明确要求本轮规划。均为布尔值，缺省为假。明确要求或复杂且无有效计划时，主控或成员必须有 `duty: planner`，否则本轮省掉规划员。纯评审和排障省略 `planning`。规划轮禁止写入或同时实施。脚本检查分工，不会自动新增角色、替主控判断计划质量或启动下一轮。
-- 用户偏好读取自 `~/.config/rex-collab/config.toml`，Python 3.11+。只在新选 Rex 成员时使用，按顺序选 PATH 中第一个允许的 CLI。支持 `agy`、`codex`、`claude-code`（命令名 `claude`）。本轮禁止的 Rex CLI 写入顶层 `exclude`，按原值逐项传给组队命令，例如 `--exclude agy --exclude codex`。有排除项时，复用成员必须填已核实的 `agent`。候补全被排除时组队会在创建前停止，按用户要求核对是否允许本轮不启用接管。若点名成员或整条偏好列表均不可用，报告缺口。不得借候补、默认值或原生任务绕过限制。需要独立评审时避开原实现者。可执行文件存在不代表已登录或有配额。
+- 用户偏好读取自 `~/.config/rex-collab/config.toml`，Python 3.11+。只在新选 Rex 成员时使用，按顺序选 PATH 中第一个允许的 CLI。支持 `agy`、`codex`、`omp`、`claude-code`（命令名 `claude`）。本轮禁止的 Rex CLI 写入顶层 `exclude`，按原值逐项传给组队命令，例如 `--exclude agy --exclude codex`。有排除项时，复用成员必须填已核实的 `agent`。候补全被排除时组队会在创建前停止，按用户要求核对是否允许本轮不启用接管。若点名成员或整条偏好列表均不可用，报告缺口。不得借候补、默认值或原生任务绕过限制。需要独立评审时避开原实现者。可执行文件存在不代表已登录或有配额。
 - 无对应配置时保留原选人流程，主控核对排除项后补全 CLI。按计划结果调用 `create-team.py --member WINDOW ROLE AGENT DIR`，原生行不传。接管配置和角色排序互不授权，`check` 不重读当前偏好。
 
 例如已有用户偏好且需要规划一项迁移时，主控可用以下清单。收齐只读结果后核实计划，再以 `"planning":{"ready":true}` 和新的任务号单独安排实施。
@@ -69,8 +69,30 @@ python3 -B "$skill_dir/scripts/roster.py" check
 
 指纹仅比较两个时间点，无法发现中途改写后还原、Git 忽略或隐藏的修改。它不冻结文件。工作区很大或包含敏感未跟踪文件时用干净的隔离副本。纯进度仅供跟进，失败经核实按 BLOCKED 记录，不能通过检查。
 
+## 交付语义验收
+
+只给有明确依据的成员添加非空 `criteria`。键是短标识符，值是主控从契约确认的规范短码，参与任务摘要。例子中旧 UI 会把空值当作 0，必须先兼容空值，回滚时反向操作。实际顺序取决于项目。独立派发只提供问题和可选值，不泄露预期结论。
+
+```json
+{"criteria":{"rollout":"ui_first","rollback":"api_first"}}
+```
+
+回执在原有 `evidence` 外附 `answers`，主控只记录真实答复。下例是增量字段，仍需清单中的真实任务号、身份和状态。
+
+```json
+{"answers":{"rollout":"ui_first","rollback":"api_first"}}
+```
+
+这类任务的 `checks` 值改为各项独立依据，包含相关验证结果。其他任务仍用字符串。
+
+```json
+{"checks":{"R17":{"rollout":"Old UI coerces null to zero in count.ts. New UI handles both shapes.","rollback":"Revert API to numbers before restoring the old UI. Both client fixtures passed."}}}
+```
+
+缺项、短码不一致或依据空白会返回 `needs_review` 与 `missing_or_mismatched`。不认识的键或错误结构视为输入错误。脚本只比较短码和证据完整性，不能判断自然语言真假。主控核实引用、兼容窗口和交接原文后才能填 checks。使用新票复核错误项，保留原票，禁止为通过而改动原答案或预期值。
+
 ## 主控验收
 
 主控把绑定后的清单送给 `python3 -B "$skill_dir/scripts/roster.py" check`。追加顶层 `reports` 数组，每项含原通道实际返回的 `task`、`via`、`member`、Rex 的 `session`、`status`（DONE 或 BLOCKED）和非空 `evidence`。仅收录核实过来源的回报。不能照抄清单作为收到回复的证明。任务分配、发出和命令退出都不能作完成证明。
 
-主控独立检查文件、diff、测试结果和基线后，将通过项的核实依据写入顶层 `checks`，键为任务号，值为非空说明。执行者不能替主控填写。退出码 0 要求全部 accepted，1 表示有 pending、reported 或 blocked，格式、身份或票号错误时检查诊断。脚本只校验清单一致性，不认证身份或判断证据真假。最终报告逐项列出证据、缺口和总体结论。完成评审可以得到拒绝合并的结论。
+主控独立检查文件、diff、测试结果和基线后，将通过项的核实依据写入顶层 `checks`，键为任务号，值为非空说明。执行者不能替主控填写。退出码 0 要求全部 accepted，1 表示有 pending、reported、blocked、stale 或 needs_review，格式、身份或票号错误时检查诊断。脚本只校验清单一致性，不认证身份或判断证据真假。最终报告逐项列出证据、缺口和总体结论。完成评审可以得到拒绝合并的结论。

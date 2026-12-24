@@ -27,12 +27,13 @@ def read_rex(deadline, *args):
     ).stdout
 
 
-def observe(session, block, task, deadline, expected=None, *, follow=False):
+def observe(session, block, task, deadline, expected=None, *, follow=False, on_repeat=None):
     target = ("-s", session, "-b", block)
     records = json.loads(read_rex(deadline, "block", "call", *target, "program_status"))
     records = records.get("records") or []
     screen = read_rex(deadline, "capture", *target, "--trim", "--unwrap")
-    tail = [line.strip() for line in screen.splitlines() if line.strip()][-100:]
+    visible = [line.strip() for line in screen.splitlines() if line.strip()]
+    tail = visible[-100:]
     if any(re.search(r"trust (this|the) (folder|directory|project)|sign in to continue|"
                      r"allow this (command|action)|do you want to proceed|是否信任|需要登录",
                      line, re.I) for line in tail[-10:]):
@@ -42,25 +43,38 @@ def observe(session, block, task, deadline, expected=None, *, follow=False):
     proc = json.loads(read_rex(deadline, "block", "call", *target, "process"))["foreground"]
     current = [r for r in records if proc and r.get("owner", {}).get("pid") == proc["pid"]]
     apps = {r["app"] for r in current}
-    if len(apps) != 1 or not apps <= {"antigravity", "claude-code", "codex"}:
+    if len(apps) != 1 or not apps <= {"antigravity", "claude-code", "codex", "omp"}:
+        return "inspect"
+    app = current[0]["app"]
+    if app == "omp" and proc.get("name") != "omp":
+        return "inspect"
+    if expected is not None and (app, proc.get("cwd")) != expected:
         return "inspect"
     # Claude Code can publish a second record for a background job under the same PID.
     states = {r["state"] for r in current}
+    if "blocked" in states:
+        return "waiting_input" if follow else "blocked"
+    if "error" in states:
+        return "failed" if follow else "inspect"
     if not states <= {"working", "idle", "done"}:
-        return "inspect"
-    if expected is not None and (current[0]["app"], proc.get("cwd")) != expected:
         return "inspect"
     if "working" in states:
         if not follow:
             return "pending"
         if any(not r.get("id") and r["state"] == "working" for r in current):
-            return progress(tail, task, current[0]["app"]) or "running"
+            if on_repeat:
+                hint = repeated_work(tail, task, app)
+                if hint:
+                    on_repeat(hint)
+            return progress(tail, task, app) or "running"
         return "running"
     if task is None:
         return "check_input"
     if states != {"done"} or not any(not r.get("id") for r in current):
         return "pending"
-    return receipt(tail, task, current[0]["app"], follow=follow)
+    if app == "omp":
+        return omp_receipt(visible, task)
+    return receipt(tail, task, app, follow=follow)
 
 
 def turn_start(tail):
@@ -78,9 +92,72 @@ def lines(tail, start):
         yield line
 
 
+def omp_turn(tail, task):
+    # The OMP composer shows suggested input even after a finished turn.
+    end = next((i for i in reversed(range(1, len(tail)))
+                if tail[i].startswith("❯") and tail[i - 1].startswith("───")), len(tail))
+    body = tail[:end]
+    for i in reversed(range(len(body))):
+        if re.match(r"^\[[A-Za-z0-9_-]{1,64}\]\s", body[i]):
+            return body[i + 1:] if body[i].startswith(f"[{task}] ") else []
+    return body
+
+
+def omp_receipt(tail, task):
+    # Plain OMP output has no assistant bullet. Require a final standalone tag
+    # above the completed-turn timer, never an inline instruction or draft.
+    body = omp_turn(tail, task)
+    while body and (body[-1].startswith("───") or re.fullmatch(r"\S+\s+[\d.]+\s+tok/s?", body[-1])):
+        body.pop()
+    if not body or not re.search(r"\b(?:tok|tokens?)(?: · <?\$\d+(?:\.\d+)?)? this turn\b", body[-1]):
+        return "pending"
+    body.pop()
+    if len(body) < 2:
+        return "pending"
+    footer = re.fullmatch(r"\[([A-Za-z0-9_-]{1,64}) (DONE|BLOCKED|FAILED)\]", body[-1])
+    if not footer:
+        return "pending"
+    if footer[1] != task:
+        # A mistyped receipt in the requested turn needs inspection, never fuzzy matching.
+        return "inspect" if any(line.startswith(f"[{task}] ") for line in tail) else "pending"
+    if not any(line.startswith(body[-1] + " ") for line in body[:-1]):
+        return "pending"
+    return {"DONE": "report", "BLOCKED": "blocked", "FAILED": "failed"}[footer[2]]
+
+
+def repeated_work(tail, task, app):
+    """Count completed operations in one view, never identical polling samples."""
+    seen = {}
+    body = omp_turn(tail, task) if app == "omp" else tail[turn_start(tail):]
+    for line in body:
+        if f"[{task} PROGRESS]" in line:
+            seen.clear()
+        call = re.match(r"^(?:\uf00c|✔|✓|⏺|●|•)\s+(.+)$", line)
+        if not call:
+            continue
+        op = call[1]
+        if re.match(r"(Edit|Write|Update|Patch|Apply patch)\b", op):
+            seen.clear()
+            continue
+        if re.match(r"Read(?:ing)?[ (]", op) and not re.match(r"Read(?:ing)? \d+ files?\b", op):
+            kind = "read"
+        elif re.match(r"(?:Bash\(|Ran |Run |\$ )(?:go test|pytest|python3? -m unittest|npm test|cargo test)\b", op):
+            kind = "test"
+        elif re.match(r"(?:SnapCompact|Compacted context)\b", op):
+            kind = op = "compact"
+        else:
+            continue
+        key = (kind, op)
+        seen[key] = seen.get(key, 0) + 1
+    return next((kind for (kind, _), count in seen.items() if count >= 3), None)
+
+
 def progress(tail, task, app):
     # Require an assistant header and a monotonically increasing checkpoint number.
     marker = re.compile(r"^([⏺•●▸])\s+\[" + re.escape(task) + r" PROGRESS\]\s+([1-9]\d{0,5})\s+\S")
+    if app == "omp":
+        plain = re.compile(r"^\[" + re.escape(task) + r" PROGRESS\]\s+([1-9]\d{0,5})\s+\S")
+        return max((int(m[1]) for line in omp_turn(tail, task) if (m := plain.match(line))), default=0)
     step = 0
     start = turn_start(tail)
     for line in lines(tail, start):
@@ -125,6 +202,7 @@ def wait(session, targets, timeout, *, expected=None, emit=None, stall=180):
     follow = emit is not None
     last = dict.fromkeys(targets, start)
     steps = dict.fromkeys(targets, 0)
+    warned = set()
     delay = 1
     active = {"pending", "running", "progress", "stalled"}
     while time.monotonic() < deadline:
@@ -133,8 +211,10 @@ def wait(session, targets, timeout, *, expected=None, emit=None, stall=180):
             previous = results[block]["state"]
             if previous not in active:
                 continue
+            hints = []
             try:
-                state = observe(session, block, task, deadline, expected[block] if expected else None, follow=follow)
+                state = observe(session, block, task, deadline, expected[block] if expected else None,
+                                follow=follow, on_repeat=hints.append if follow else None)
             except (TimeoutError, subprocess.TimeoutExpired):
                 return "timeout", results
             except (subprocess.CalledProcessError, OSError, ValueError, TypeError, KeyError):
@@ -148,6 +228,12 @@ def wait(session, targets, timeout, *, expected=None, emit=None, stall=180):
                         state = "progress"
                     else:
                         state = "running"
+                for kind in hints:
+                    key = (block, steps[block], kind)
+                    if key not in warned:
+                        warned.add(key)
+                        emit({"block": block, "task": task, "state": "repeated_work",
+                              "kind": kind, "step": steps[block], "observed_ms": elapsed})
                 if state in ("pending", "running"):
                     if now - last[block] >= stall:
                         state = "stalled"
