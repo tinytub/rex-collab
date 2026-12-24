@@ -14,7 +14,15 @@
 1. 主控先读回并保留必要证据，独立验收。已登记的任务（含启动评审）用 task.py resume 核查并 accept 后才能回收。混合清单用 `roster.py check` 核对 accepted，评审核对 drift。阶段只处理已验收且无后续职责的成员。实现者等修复和复核结束，规划员等关键设计疑问解决，评审员等分歧和增量复核结束。未验收、写入未核实、待返工、用户还要查看原窗格时保留。
 2. `on-stage` 在阶段结束调用 stage。它和 `on-completion` 都在整个任务验收后、最终回复前调用 complete。按团队分别传入已验收的完整 Block ID 和最后一张票。默认 manual 只在用户明确要求退出时调用 manual。单独的 DONE、idle、超时、主控消失均不授权退出。
 3. 对本次新建的候补，仅在整个任务结束时用 complete 的 `--block`。仅未接管、启动指纹不变且监控明确记录 no_handoff 才能退出。监控仍占锁时返回 deferred，由原 watcher 结束后核验。已接管、跳过、监控异常或无法确认的候补保留。不得用 manual 绕过监控。
-4. 脚本仅在身份、进程、状态、票号和空输入框通过复查后向指定 Block 提交一次 `/exit`。只把 closed 计为本次回收。absent 表示原目标已不在登记位置，untracked 表示没有回收权限，deferred 表示尚未确认。逐个报告保留和待检查原因。禁止盲重发、代批、强杀、关闭整个 Window 或 Session。
+4. 脚本仅在身份、进程、状态、票号和空输入框通过复查后向指定 Block 提交一次 `/exit`。只把 closed 计为本次回收。absent 表示原目标已不在登记位置，untracked 表示没有回收权限，deferred 表示尚未确认。逐个报告保留和待检查原因。禁止盲重发、代批、强杀或绕过脚本关闭 Window 和 Session。
+
+## 临时 Session
+
+只有建队时新建的临时 Session 才会登记 `owns_session: true`。已有 Session、旧登记和 `--keep` 不授予权限。保留成员、复用成员或其他团队扩展该 Session 会撤销原团队的 Session 回收权限。
+
+最后一个成员按原策略退出后，脚本检查该 Session 没有未结束任务，两次核对完整 ID、原名、空窗口列表、空 Block 列表（含分离的 Block）及相同的 revision 后才关闭。Rex 没有条件关闭接口，检查与关闭之间仍可能有其他客户端写入。需要继续使用时提前用 `keep` 保留成员。
+
+分别查看返回值中的 `block:…` 和 `session:…`。Session 的 `closed` 表示关闭后已确认消失，`absent` 表示已不在，`retained` 表示保留，`pending` 和 `inspect` 需要按下方恢复流程核实。没有 Session 结果时不要根据 Block 结果推断 Session 已关闭。
 
 下列命令分别展示各动作，不能按顺序批量执行。变量取自对应团队的真实返回值。多个目标可重复传入选项，候补不存在时省略对应参数。
 
@@ -35,7 +43,7 @@ python3 -B "$release" manual "$team" --task "$block" "$ticket"
 jq -c --arg id "$block" 'select(.block == $id) | .time |= todateiso8601' ~/.local/state/rex-collab/releases.jsonl
 ```
 
-每行记录 Unix 秒、团队、Session、Block、角色、登记票号（可为空）、建队策略、触发动作和结果。旧流程绑定的任务和延后回收的候补同样记录。日志不保存终端、任务正文或路径。
+每行记录 Unix 秒、团队、Session、Block、角色、登记票号（可为空）、建队策略、触发动作和结果。Session 事件的 `block` 为 `null`，角色和票号来自最后一条成员登记。旧流程绑定的任务和延后回收的候补同样记录。日志不保存终端、任务正文或路径。
 
 - `action` 说明触发原因，包括 `complete`、`stage`、`manual`。只有 `result=closed` 表示本次退出请求后已确认目标消失。
 - `exiting` 仅表示退出意图。若没有后续结果，用 `list` 和 `recover` 核实，禁止据此重发。意图写入失败时不发送退出命令，结果写入失败时保留登记。
@@ -51,5 +59,6 @@ python3 -B "$skill_dir/scripts/release-team.py" recover "$old_team" --block "$ol
 ```
 
 - recover 不发输入，只清除已核实不在原位置的记录。present 只说明登记的进程仍在。先确认原主控已停止、无人复用、没有并行写入和待处理任务，复核实际结果。经用户明确同意再用原团队和票号 manual。只创建却未派发且已核实空闲的成员可用 `manual "$old_team" --block "$old_block"`。
+- 若 Block 已退出但 Session 仍为空，recover 会保留最后一条登记并标记 `session_pending`。确认无未结任务且用户授权后，仍用原团队和原 Block 执行 `manual "$old_team" --block "$old_block"`，脚本重新核验后只关闭空 Session。若看到 `session_exiting`，先 recover 核实上次结果，禁止直接重试。要保留空 Session 时用 keep 撤销登记。
 - incomplete 表示创建后尚未完成登记，inspect 表示无法固定进程身份，exiting 表示可能已发送退出请求。这些状态仍在场时只能人工检查，绝不补发。用户决定保留时用 keep 撤销登记。若创建请求尚未收到 Rex 的 ID 就中断，需人工核对布局，不能按名称补登记。
 - 没有后台定时扫描。除已授权且仍运行的候补 watcher，主控退出后不会自行投递。不要把上次任务的回收混入本次 complete。

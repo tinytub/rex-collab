@@ -1,4 +1,4 @@
-"""Track only newly created Rex blocks. A coordinator explicitly selects each release."""
+"""Track newly created Rex blocks and retire their dedicated empty sessions."""
 
 import argparse
 from contextlib import contextmanager
@@ -69,7 +69,14 @@ def open_tasks(tasks):
 
 def summary(rows):
     return [{**{key: row[key] for key in ("team", "session", "role", "state", "task", "created")},
-             "block": bid, "deferred": row.get("deferred", False)} for bid, row in rows.items()]
+             "block": bid, "deferred": row.get("deferred", False),
+             "owns_session": bool(row.get("session_label"))} for bid, row in rows.items()]
+
+
+def retain_session(rows, sid):
+    for row in rows.values():
+        if row["session"] == sid:
+            row.pop("session_label", None)
 
 
 def process(deadline, sid, bid):
@@ -90,25 +97,39 @@ class Setup:
         # A new setup supersedes every earlier release right, even if it later fails.
         with registry() as (rows, save):
             require(rows.get(bid, {}).get("state") != "exiting", "Inspect pending exit before reuse")
-            if rows.pop(bid, None):
+            row = rows.pop(bid, None)
+            if row:
+                retain_session(rows, row["session"])
                 save()
 
     @contextmanager
-    def creating(self):
+    def creating(self, *, new_session=None):
         # Serialize the Rex mutation and its receipt against another coordinator's reuse.
         with registry() as (rows, save):
-            yield lambda sid, bids: self.created(rows, save, sid, bids)
+            yield lambda sid, bids: self.created(rows, save, sid, bids, new_session)
 
-    def created(self, rows, save, sid, bids):
-        if self.keep:
-            return
+    def created(self, rows, save, sid, bids, new_session):
         full_id(sid, "session")
+        existing = [r for r in rows.values() if r["session"] == sid]
+        if existing:
+            require(new_session is None, "Session already registered")
+            if any(r["team"] != self.team for r in existing):
+                retain_session(rows, sid)
+            else:
+                # A standby added by the same setup can be the last member out.
+                new_session = existing[0].get("session_label")
+        if self.keep:
+            if existing:
+                save()
+            return
         for bid in bids:
             full_id(bid, "block")
             require(bid not in rows, "Duplicate created block")
             rows[bid] = dict(team=self.team, session=sid, endpoint=self.endpoint,
                              cleanup=self.cleanup, state="incomplete", role=None, task=None,
                              project=os.getcwd(), created=int(time.time()))
+            if new_session:
+                rows[bid]["session_label"] = new_session
         save()
 
     def finish(self, result, groups):
@@ -167,16 +188,23 @@ class Setup:
                                        previous=[r for r in self.previous if r["block"] in rows])
 
 
-def present(deadline, row, bid):
-    sid = row["session"]
+def session_view(deadline, sid):
     try:
         view = json.loads(read(deadline, "session", "inspect", sid, "--json"))
     except subprocess.CalledProcessError:
         sessions = json.loads(read(deadline, "ls", "--json"))["sessions"]
         if isinstance(sessions, list) and all(s["session_id"] != sid for s in sessions):
-            return False
+            return None
         raise
     require(view["session_id"] == sid, "Session changed")
+    return view
+
+
+def present(deadline, row, bid):
+    sid = row["session"]
+    view = session_view(deadline, sid)
+    if view is None:
+        return False
     # Rex omits windows after the last pane exits. Confirm the session is empty.
     if "windows" not in view:
         listing = json.loads(read(deadline, "block", "ls", "-s", sid, "--json"))
@@ -291,9 +319,52 @@ def release(row, bid, task, action, save):
     return "closed"
 
 
+def empty_revision(deadline, row):
+    sid = row["session"]
+    view = session_view(deadline, sid)
+    if view is None:
+        return "absent"
+    if (view.get("label") != row["session_label"] or view.get("windows", []) != []
+            or view.get("active_window_id")):
+        return "retained"
+    # Layout alone misses detached blocks.
+    listing = json.loads(read(deadline, "block", "ls", "-s", sid, "--json"))
+    if listing.get("blocks") != []:
+        return "retained"
+    require(type(view.get("revision")) is int, "Missing session revision")
+    return view["revision"]
+
+
+def finish_session(row, action, state, save):
+    sid = row["session"]
+    deadline = time.monotonic() + 8
+    revision = empty_revision(deadline, row)
+    if revision in ("absent", "retained"):
+        return revision
+    # Recovery only observes. Reconcile an uncertain kill before any manual retry.
+    require(row["state"] != "session_exiting" or action == "recover", "Recover the session first")
+    if action != "manual" and state != "closed":
+        return "pending"
+    tasks, _ = load_records("tasks.json")
+    if any(t["session"] == sid for t in open_tasks(tasks)):
+        return "pending"
+    check_policy(row, action)
+    audit(row, None, action, "exiting")
+    row["state"] = "session_exiting"
+    save()
+    # Rex has no conditional destroy. Recheck under the registry lock just before kill.
+    if empty_revision(deadline, row) != revision:
+        return "retained"
+    read(deadline, "session", "kill", sid)
+    require(session_view(deadline, sid) is None, "Session exit unconfirmed")
+    return "closed"
+
+
 def apply(rows, save, bid, task, action):
     row = rows[bid]
+    sid = row["session"]
     if action == "keep":
+        retain_session(rows, sid)
         state = "retained"
     else:
         root = fail["DEFAULT_ROOT"]
@@ -308,20 +379,34 @@ def apply(rows, save, bid, task, action):
                 check_policy(row, action)
                 row["deferred"] = True
                 save()
-                return "deferred"
+                return {bid: "deferred"}
             state = release(row, bid, task, action, save)
-    if state not in ("bound", "present"):
-        audit(row, bid, action, state)
-        del rows[bid]
-        save()
-    return state
+    result = {bid: state}
+    if state in ("bound", "present"):
+        return result
+    audit(row, bid, action, state)
+    # Keep the last registration across a crash until both outcomes are known.
+    if row.get("session_label") and not any(b != bid and r["session"] == sid for b, r in rows.items()):
+        try:
+            result[sid] = finish_session(row, action, state, save)
+            audit(row, None, action, result[sid])
+        except ERRORS:
+            result[sid] = "inspect"
+            return result
+        if result[sid] == "pending":
+            row["state"] = "session_pending"
+            save()
+            return result
+    del rows[bid]
+    save()
+    return result
 
 
 def finish_watch(bid, events):
     with registry() as (rows, save):
         row = rows.get(bid, {})
         if row.get("deferred") and row["events"] == str(events):
-            return apply(rows, save, bid, None, "complete")
+            return apply(rows, save, bid, None, "complete")[bid]
 
 
 def main():
@@ -349,13 +434,13 @@ def main():
                 result[bid] = "untracked"
                 continue
             try:
-                result[bid] = apply(rows, save, bid, task, args.action)
+                result.update(apply(rows, save, bid, task, args.action))
             except ERRORS as error:
                 result[bid] = str(error) if type(error) is ValueError else "inspect"
         print(json.dumps(result))
         if args.action == "bind":
             return int(any(state != "bound" for state in result.values()))
-        success = ("absent", "closed", "retained", "untracked", "present", "deferred")
+        success = ("absent", "closed", "retained", "untracked", "present", "deferred", "pending")
         return int(any(state not in success for state in result.values()))
 
 

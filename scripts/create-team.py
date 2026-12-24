@@ -393,7 +393,7 @@ def main():
         for session in sessions:
             if session["label"] == name:
                 raise ValueError(f"Session exists: {session['session_id']}. Inspect before reuse.")
-        with tracking.creating() as record:
+        with tracking.creating(new_session=name) as record:
             result = rex("api", "call", "session.create", "-", payload=spec)
             sid = result["session_id"]
             if any(sid == session["session_id"] for session in sessions):

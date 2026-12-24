@@ -98,6 +98,111 @@ class RexFixture(unittest.TestCase):
         return json.loads(out.getvalue())
 
 
+class SessionTests(RexFixture):
+    def setUp(self):
+        super().setUp()
+        self.mode()
+        self.blocks.pop(0)
+        self.view["revision"] = 1
+        self.kills = 0
+        self.detached = []
+        self.vanish = True
+        self.setup = life.Setup(self.endpoint, False)
+        with patch.dict(team.lifecycle, Setup=lambda *args: self.setup), \
+                patch("shutil.which", return_value="/bin/claude"), \
+                patch.object(team, "rex", side_effect=[dict(endpoint=self.endpoint), {"sessions": []},
+                             dict(session_id=SID, initial_windows=[dict(block_ids=[BID])]), self.view]), \
+                patch("sys.argv", ["create-team.py", "backup", *member, "--no-failover"]):
+            self.assertTrue(team.main()["lifecycle"]["members"][0]["owns_session"])
+        self.invoke("bind", *TICKET)
+
+    def rex(self, deadline, *args):
+        if args == ("session", "kill", SID):
+            self.kills += 1
+            return ""
+        if args == ("session", "inspect", SID, "--json") and self.kills and self.vanish:
+            raise life.subprocess.CalledProcessError(1, "rex")
+        if args == ("ls", "--json"):
+            return '{"sessions":[]}'
+        if args == ("block", "ls", "-s", SID, "--json"):
+            return json.dumps(dict(blocks=self.detached))
+        value = super().rex(deadline, *args)
+        if args[0] == "send":
+            self.view["windows"] = []
+        return value
+
+    def test_release_dedicated_session_once_and_audit(self):
+        self.assertEqual(self.invoke("complete", *TICKET), {BID: "closed", SID: "closed"})
+        self.assertEqual(self.invoke("complete", *TICKET), {BID: "untracked"})
+        self.assertEqual(self.kills, 1)
+        self.assertEqual([(e["block"], e["result"]) for e in self.audit_events()],
+                         [(BID, "exiting"), (BID, "closed"), (None, "exiting"), (None, "closed")])
+
+    def test_another_registration_prevents_session_cleanup(self):
+        with self.setup.creating() as record:
+            record(SID, [OLD])
+        self.assertEqual(self.invoke("complete", *TICKET), {BID: "closed"})
+        self.assertEqual(self.kills, 0)
+        self.assertEqual(self.invoke("list")[0]["block"], OLD)
+
+    def test_keep_revokes_session(self):
+        with self.setup.creating() as record:
+            record(SID, [OLD])
+        self.assertTrue(all(r["owns_session"] for r in self.invoke("list")))
+        self.invoke("keep", "--block", OLD)
+        self.assertFalse(self.invoke("list")[0]["owns_session"])
+        self.assertEqual(self.invoke("complete", *TICKET), {BID: "closed"})
+        self.assertEqual(self.kills, 0)
+
+    def test_other_team_extending_session_revokes_authority(self):
+        with life.Setup(self.endpoint, True).creating() as record:
+            record(SID, [OLD])
+        self.assertFalse(self.invoke("list")[0]["owns_session"])
+        self.invoke("complete", *TICKET)
+        self.assertEqual(self.kills, 0)
+
+    def test_detached_block_prevents_close(self):
+        self.detached.append(dict(block_id=OLD))
+        self.assertEqual(self.invoke("complete", *TICKET)[SID], "retained")
+        self.assertEqual(self.kills, 0)
+
+    def test_renamed_session_is_retained(self):
+        self.view["label"] = "renamed"
+        self.assertEqual(self.invoke("complete", *TICKET)[SID], "retained")
+        self.assertEqual(self.kills, 0)
+
+    def test_changed_revision_aborts_destroy(self):
+        with patch.object(life, "empty_revision", side_effect=[2, 4]):
+            self.assertEqual(self.invoke("complete", *TICKET)[SID], "retained")
+        self.assertEqual(self.kills, 0)
+
+    def test_crash_after_exit_requires_explicit_empty_session_cleanup(self):
+        with patch.object(life, "finish_session", side_effect=SystemExit), self.assertRaises(SystemExit):
+            self.invoke("complete", *TICKET)
+        self.assertEqual(self.invoke("recover", "--block", BID), {BID: "absent", SID: "pending"})
+        self.assertEqual(self.kills, 0)
+        self.assertEqual(self.invoke("list")[0]["state"], "session_pending")
+        self.assertEqual(self.invoke("manual", "--block", BID), {BID: "absent", SID: "closed"})
+        self.assertEqual(self.sent, [BID])
+        self.assertEqual(self.invoke("list"), [])
+
+    def test_missing_confirmation_is_not_replayed(self):
+        self.vanish = False
+        self.assertEqual(self.invoke("complete", *TICKET, code=1), {BID: "closed", SID: "inspect"})
+        self.assertEqual(self.invoke("list")[0]["state"], "session_exiting")
+        self.assertEqual(self.invoke("manual", "--block", BID, code=1)[SID], "inspect")
+        self.assertEqual(self.kills, 1)
+        self.vanish = True
+        self.assertEqual(self.invoke("recover", "--block", BID)[SID], "absent")
+        self.assertEqual(self.kills, 1)
+
+    def test_open_ticket_blocks_cleanup(self):
+        (life.ROOT / "tasks.json").write_text(json.dumps({"R2": dict(
+            session=SID, member=OLD, state="submitted")}))
+        self.assertEqual(self.invoke("complete", *TICKET)[SID], "pending")
+        self.assertEqual(self.kills, 0)
+
+
 class LifecycleTests(RexFixture):
     def test_create_integration_and_reuse_revokes_first_team(self):
         self.mode()
