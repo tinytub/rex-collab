@@ -163,6 +163,8 @@ Use `on-stage` to also release workers with no remaining duties after a verified
 
 After an interruption, the next setup reports outstanding registrations from the same server and launch directory. Run `python3 -B scripts/release-team.py list` and then `recover TEAM --block BLOCK` with the same script. Recovery sends no input and drops records for confirmed absent targets. Verify ownership and work before explicitly requesting a manual release. There is no idle timer. Local metadata lives in `~/.local/state/rex-collab/` without transcripts. See the [coordinator protocol](references/lifecycle.md).
 
+Look up releases by block, team or ticket in `~/.local/state/rex-collab/releases.jsonl` after registration ends. Only `closed` confirms exit. If the last entry is `exiting`, inspect the original target before taking any further action.
+
 ## Boundaries
 
 - Submitted input does not prove completion. Check the task ID, actual reply and test evidence. Leave login, trust and permission prompts to the user.

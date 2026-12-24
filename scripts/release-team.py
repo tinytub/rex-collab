@@ -51,6 +51,18 @@ def registry():
         yield load_records("members.json")
 
 
+def audit(row, bid, action, result):
+    # The registry lock serializes appends, including deferred watcher releases.
+    event = {key: row[key] for key in ("team", "session", "role", "task", "cleanup")}
+    event.update(time=int(time.time()), block=bid, action=action, result=result)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW
+    try:
+        with os.fdopen(os.open(ROOT / "releases.jsonl", flags, 0o600), "a") as stream:
+            print(json.dumps(event), file=stream)
+    except OSError as error:
+        raise ValueError("Cannot write releases.jsonl. Inspect registration before retrying") from error
+
+
 def open_tasks(tasks):
     return (r for r in tasks.values() if r["state"] not in ("accepted", "resolved"))
 
@@ -270,6 +282,7 @@ def release(row, bid, task, action, save):
     first = verify(deadline, row, bid, task)
     require(present(deadline, row, bid) and verify(deadline, row, bid, task) == first, "Target changed")
     # Journal before submission. A crash or an ambiguous response must never replay /exit.
+    audit(row, bid, action, "exiting")
     row["state"] = "exiting"
     save()
     read(deadline, "send", "--submit", "-s", sid, "-b", bid, "/exit")
@@ -298,6 +311,7 @@ def apply(rows, save, bid, task, action):
                 return "deferred"
             state = release(row, bid, task, action, save)
     if state not in ("bound", "present"):
+        audit(row, bid, action, state)
         del rows[bid]
         save()
     return state

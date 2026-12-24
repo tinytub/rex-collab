@@ -53,6 +53,9 @@ class RexFixture(unittest.TestCase):
     def mode(self, mode="on-completion"):
         self.config.write_text(f'[lifecycle]\ncleanup = "{mode}"\n')
 
+    def audit_events(self):
+        return [json.loads(line) for line in (life.ROOT / "releases.jsonl").read_text().splitlines()]
+
     def rex(self, deadline, *args):
         if args[0] == "whoami":
             return json.dumps(dict(endpoint=self.endpoint, block_id=OLD))
@@ -137,6 +140,31 @@ class LifecycleTests(RexFixture):
                          {BID: "closed", OLD: "untracked"})
         self.assertEqual(self.invoke("complete", *TICKET), {BID: "untracked"})
         self.assertEqual(self.sent, [BID])
+        events = self.audit_events()
+        self.assertEqual([event["result"] for event in events], ["exiting", "closed"])
+        for event in events:
+            self.assertIsInstance(event.pop("time"), int)
+            self.assertEqual(event, dict(team=self.setup.team, session=SID, block=BID, role="api",
+                                         task="R1", cleanup="on-completion", action="complete",
+                                         result=event["result"]))
+        self.assertEqual((life.ROOT / "releases.jsonl").stat().st_mode & 0o077, 0)
+
+    def test_audit_failure_before_exit_does_not_send_or_revoke_ownership(self):
+        self.mode()
+        self.create()
+        (life.ROOT / "releases.jsonl").mkdir()
+        self.assertIn("releases.jsonl", self.invoke("complete", *TICKET, code=1)[BID])
+        self.assertEqual(self.invoke("list")[0]["state"], "owned")
+        self.assertFalse(self.sent)
+
+    def test_final_audit_failure_keeps_exit_guard(self):
+        self.mode()
+        self.create()
+        with patch.object(life, "audit", side_effect=[None, OSError()]):
+            self.invoke("complete", *TICKET, code=1)
+        self.assertEqual(self.invoke("list")[0]["state"], "exiting")
+        self.assertEqual(self.invoke("recover", "--block", BID), {BID: "absent"})
+        self.assertEqual(self.sent, [BID])
 
     def test_stage_rebind_and_keep(self):
         self.mode("on-stage")
@@ -146,6 +174,7 @@ class LifecycleTests(RexFixture):
         self.assertFalse(self.sent)
         self.screen = SCREEN.replace("R1", "R2")
         self.assertEqual(self.invoke("stage", "--task", BID, "R2"), {BID: "closed"})
+        self.assertEqual([(e["action"], e["task"]) for e in self.audit_events()], [("stage", "R2")] * 2)
         self.assertFalse(self.create(keep=True)["members"])
 
     def test_recovery_lists_only_metadata_and_never_replays_uncertain_exit(self):
@@ -165,6 +194,8 @@ class LifecycleTests(RexFixture):
         self.assertEqual(self.invoke("recover", "--block", BID), {BID: "absent"})
         self.assertEqual(self.sent, [BID])
         self.assertEqual(self.invoke("list"), [])
+        self.assertEqual([(e["action"], e["result"], e["task"]) for e in self.audit_events()],
+                         [("complete", "exiting", "R1"), ("recover", "absent", "R1")])
 
     def test_incomplete_setup_cannot_exit(self):
         self.setup = life.Setup(self.endpoint, False)
@@ -224,6 +255,8 @@ class LifecycleTests(RexFixture):
         self.assertEqual(life.finish_watch(BID, events), "closed")
         self.assertIsNone(life.finish_watch(BID, events))
         self.assertEqual(self.sent, [BID])
+        self.assertEqual([(e["result"], e["task"]) for e in self.audit_events()],
+                         [("exiting", None), ("closed", None)])
 
     def test_accepted_prompt_shapes_and_drafts(self):
         samples = [

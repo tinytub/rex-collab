@@ -163,6 +163,8 @@ cleanup = "on-completion"
 
 主控异常退出后，下次组队会提示同一发起目录的遗留登记。用 `python3 -B scripts/release-team.py list` 查看，再按[回收和恢复协议](references/lifecycle.md)核实。没有定时清理，不因空闲或超时强杀。状态和进程元数据保存在 `~/.local/state/rex-collab/`，不会记录对话内容。
 
+回收记录追加到 `~/.local/state/rex-collab/releases.jsonl`。登记移除后仍可[按 Block、团队或票号追查](references/lifecycle.md#追查回收记录)。只有 `closed` 表示已确认退出。
+
 ## 使用边界
 
 - 发送成功只说明输入已提交。主控要核对任务号、执行者的实际回复和测试证据。遇到登录、信任或权限提示，由用户处理。

@@ -27,6 +27,20 @@ python3 -B "$release" complete "$team" --task "$block" "$ticket" --block "$stand
 python3 -B "$release" manual "$team" --task "$block" "$ticket"
 ```
 
+## 追查回收记录
+
+按完整 Block ID 查本机私有日志，登记移除后仍可查。也可以按 `team` 或 `task` 过滤。
+
+```sh
+jq -c --arg id "$block" 'select(.block == $id) | .time |= todateiso8601' ~/.local/state/rex-collab/releases.jsonl
+```
+
+每行记录 Unix 秒、团队、Session、Block、角色、登记票号（可为空）、建队策略、触发动作和结果。旧流程绑定的任务和延后回收的候补同样记录。日志不保存终端、任务正文或路径。
+
+- `action` 说明触发原因，包括 `complete`、`stage`、`manual`。只有 `result=closed` 表示本次退出请求后已确认目标消失。
+- `exiting` 仅表示退出意图。若没有后续结果，用 `list` 和 `recover` 核实，禁止据此重发。意图写入失败时不发送退出命令，结果写入失败时保留登记。
+- `absent` 表示核实时目标已不在原位，`keep` 的 `retained` 表示仅撤销登记。两者均不能计为已关闭。未登记、拒绝、等待和单纯复用不记为回收。日志仅供追查，不授予回收权限。
+
 ## 主控中断或异常退出
 
 先用 task.py list 和 resume 恢复任务，再核对成员。私有登记在 `~/.local/state/rex-collab/members.json`，仅保存本地归属、路径、进程和任务元数据，不保存正文。下次组队的 `lifecycle.previous` 提示同一服务和发起目录内仍有登记的其他团队，可能仍在工作。跨目录恢复用 list。先按任务和完整 ID 选定目标。
