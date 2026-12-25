@@ -144,6 +144,32 @@ def _status(row, deadline, endpoint):
         return "inspect"
 
 
+def target_states(tasks):
+    # Blocks are globally unique, so one list covers every session and moved panes.
+    rows = list(tasks)
+    result = {row["task"]: "unknown" for row in rows}
+    if not result:
+        return result
+    deadline = time.monotonic() + TIMEOUT
+    try:
+        endpoint = _endpoint(deadline)
+        require(isinstance(endpoint, str) and endpoint.startswith("unix://"), "Expected local Rex server")
+        raw = life["read"](deadline, "block", "ls", "-A", "-q", "--short=false")
+        lines = [line.strip() for line in raw.splitlines() if line.strip()]
+        require(lines, "Empty block list")
+        blocks = {life["full_id"](line, "block") for line in lines}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError):
+        return result
+    for row in rows:
+        try:
+            require(row.get("endpoint") == endpoint, "Wrong Rex server")
+            bid = life["full_id"](row.get("member"), "block")
+        except (ValueError, TypeError, AttributeError):
+            continue
+        result[row["task"]] = "present" if bid in blocks else "closed"
+    return result
+
+
 def sample(rows):
     active = {row["task"]: row for row in rows if row["state"] not in CLOSED}
     result = dict.fromkeys(active, "unknown")

@@ -1,6 +1,7 @@
 """Inspect registered Rex tickets. Enter focuses a ticket and sidebar Esc returns to its anchor."""
 
 import argparse
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
@@ -107,6 +108,7 @@ def focus_anchor():
 
 TERMINAL_FLAVOR = "com.superlogical.terminal.shell"
 MEMBER_REFRESH = 5
+TARGET_REFRESH = 5
 
 
 def sidebar_member(view, session, window, sidebar, anchor, previous):
@@ -130,13 +132,22 @@ def sidebar_member(view, session, window, sidebar, anchor, previous):
     return members, anchor if anchor in members else (members[0] if members else None)
 
 
-def tree_rows(tasks, live, runs, history, project, now):
+def tree_rows(tasks, live, runs, history, project, now, targets=None):
+    targets = targets or {}
+
+    def group(task):
+        return task.get("run_id") or (task["project"], task["team"])
+
+    totals = Counter(group(t) for t in tasks)
     # Keep a finished branch next to its active siblings, even outside history.
-    active = {(t["project"], t["team"]) for t in tasks
-              if not t.get("run_id") and t["state"] not in data.CLOSED}
+    active = {group(t) for t in tasks if t["state"] not in data.CLOSED
+              and targets.get(t["task"]) != "closed"}
     rows = []
     for task in tasks:
         if project and task["project"] != project:
+            continue
+        target = targets.get(task["task"], "unknown")
+        if target == "closed" and not history:
             continue
         closed = task["state"] in data.CLOSED
         if closed and not history:
@@ -144,15 +155,16 @@ def tree_rows(tasks, live, runs, history, project, now):
             if run:
                 if run["phase"] == "done" and now - run["finished_at"] > 300:
                     continue
-            elif (task["project"], task["team"]) not in active:
+            elif group(task) not in active:
                 continue
         status = "-" if closed or live is None else live.get(task["task"], "unknown")
-        rows.append(dict(task, live=status))
+        rows.append(dict(task, live=status, target=target, group_total=totals[group(task)]))
+
     def group_priority(row):
         run = runs.get(row.get("run_id"))
         if run:
             return run["phase"] == "done", -run["started_at"]
-        return (row["project"], row["team"]) not in active, 0
+        return group(row) not in active, 0
 
     return sorted(rows, key=group_priority)
 
@@ -184,10 +196,11 @@ def watch(screen, history, sidebar=False):
     tasks, runs = [], {}
     live = None if sidebar else {}
     local = False
-    message = stale = ""
-    next_read = next_sample = offset = 0
-    pending = stamp = None
-    with ThreadPoolExecutor(max_workers=1) as pool:
+    message = stale = notice = ""
+    next_read = next_sample = next_targets = notice_until = offset = 0
+    pending = lookup = stamp = None
+    targets = {}
+    with ThreadPoolExecutor(max_workers=2) as pool:
         while True:
             now = time.monotonic()
             if now >= next_read:
@@ -200,11 +213,28 @@ def watch(screen, history, sidebar=False):
                     stale = ""
                 except (OSError, ValueError) as error:
                     stale = f"Stale registry: {error}"
+            # Pane closures don't touch the registry. Refresh independently of ticket updates.
+            if tasks and lookup is None and now >= next_targets:
+                lookup = pool.submit(data.target_states, tasks)
+                next_targets = now + TARGET_REFRESH
+            if lookup and lookup.done():
+                fresh = lookup.result()
+                for row in tasks:
+                    ticket = row["task"]
+                    # A failed lookup must not bring back known closed panes.
+                    if fresh.get(ticket) == "unknown" and targets.get(ticket) == "closed":
+                        fresh[ticket] = "closed"
+                    if (targets.get(ticket) == "present" and fresh.get(ticket) == "closed"
+                            and row["state"] in ("submitted", "acknowledged", "uncertain")
+                            and (not local or row["project"] == os.getcwd())):
+                        notice = f"{row['role']} 已中断 · H 查看历史"
+                        notice_until = now + TARGET_REFRESH
+                targets, lookup = fresh, None
             if pending and pending.done():
                 live = pending.result()
                 pending = None
-            if not sidebar and pending is None and now >= next_sample:
-                active = [r for r in tasks if r["state"] not in data.CLOSED]
+            if not sidebar and targets and pending is None and now >= next_sample:
+                active = [r for r in tasks if r["state"] not in data.CLOSED and targets.get(r["task"]) != "closed"]
                 if active:
                     offset %= len(active)
                     pending = pool.submit(data.sample, active[offset:] + active[:offset])
@@ -224,14 +254,20 @@ def watch(screen, history, sidebar=False):
                     except (OSError, ValueError, subprocess.TimeoutExpired):
                         pass
                 tree.current_member = member
-            rows = tree_rows(tasks, live, runs, history, os.getcwd() if local else None, wall)
+            rows = []
+            status = notice if now < notice_until else ""
+            if tasks and not targets:
+                status = "正在核对窗格…"
+            else:
+                rows = tree_rows(tasks, live, runs, history, os.getcwd() if local else None, wall, targets)
             screen.erase()
-            tree.draw(screen, rows, runs, history, local, stale or message, wall)
+            tree.draw(screen, rows, runs, history, local, stale or message or status, wall)
             screen.refresh()
             key = screen.getch()
             if key == -1:
                 continue
             message = ""
+            notice_until = 0
             if sidebar and key in (ord("r"), ord("R"), curses.KEY_RESIZE):
                 # Splitting a single work pane changes the sidebar's height or width.
                 member_single = False
@@ -245,7 +281,7 @@ def watch(screen, history, sidebar=False):
             elif key == 9:
                 local = not local
             elif key in (ord("r"), ord("R")):
-                next_read = next_sample = 0
+                next_read = next_sample = next_targets = 0
                 stamp = None
             elif key in (10, 13, curses.KEY_ENTER, 27):
                 try:
@@ -254,6 +290,9 @@ def watch(screen, history, sidebar=False):
                     else:
                         target = next((r for r in rows if r["task"] == tree.selected), None)
                         if not target or stale:
+                            continue
+                        if target["target"] == "closed":
+                            message = "窗格已关闭 · Space 查看详情"
                             continue
                         focus(target)
                 except subprocess.CalledProcessError as error:

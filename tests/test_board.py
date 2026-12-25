@@ -15,9 +15,18 @@ sys.path.pop(0)
 class BoardTests(TestCase):
     def setUp(self):
         self.row = dict(task="R1", state="submitted", project=os.getcwd(), team="a",
-                        member="block:target", session="session:target", created=1)
+                        member="block:target", session="session:target", created=1, role="worker")
         self.other = dict(self.row, task="R2", project="/other", state="reported")
         self.closed = dict(self.row, task="R3", state="resolved")
+        self.lookup = self.enterContext(patch.object(board.data, "target_states",
+                                                    return_value={"R1": "present", "R2": "present", "R3": "present"}))
+        # Complete the asynchronous reads within each simulated frame.
+        pool = self.enterContext(patch.object(board, "ThreadPoolExecutor")).return_value.__enter__.return_value
+        def submit(fn, *args):
+            job = Mock()
+            job.result.return_value = fn(*args)
+            return job
+        pool.submit.side_effect = submit
 
     def test_attention_first_and_history_no_live_state(self):
         tasks = [self.row, self.other, self.closed]
@@ -93,6 +102,36 @@ class BoardTests(TestCase):
         self.assertEqual(len(board.tree_rows(rows, {}, runs, False, None, 401)), 1)
         self.assertEqual(len(board.tree_rows(rows, {}, runs, True, None, 401)), 2)
 
+    def test_hidden_targets_keep_original_totals_and_history(self):
+        tasks = [dict(self.row, run_id="A"), dict(self.other, run_id="A", project=os.getcwd()), self.closed]
+        original = [dict(row) for row in tasks]
+        targets = {"R1": "closed", "R2": "unknown", "R3": "closed"}
+        row, = board.tree_rows(tasks, None, {}, False, None, 50, targets)
+        self.assertEqual((row["task"], row["target"], row["group_total"]), ("R2", "unknown", 2))
+        rows = board.tree_rows(tasks, None, {}, True, None, 50, targets)
+        self.assertEqual({r["task"]: r["target"] for r in rows}, targets)
+        self.assertEqual(tasks, original)
+
+    def test_sidebar_tracks_closure_without_registry_change_and_blocks_history_jump(self):
+        screen = Mock()
+        screen.getch.side_effect = [-1, ord("H"), 10, ord("h"), ord("q")]
+        tree = Mock(selected="R1", details=False)
+        self.lookup.side_effect = [{"R1": "present"}, {"R1": "closed"}, {"R1": "unknown"}]
+        with patch.object(board_sidebar, "Sidebar", return_value=tree), \
+                patch.object(board.data, "load_tasks", return_value=[self.row]) as load, \
+                patch.object(board.data, "load_runs", return_value={}), \
+                patch.object(board.data, "registry_stamp", return_value=[1]), \
+                patch.object(board.time, "monotonic", side_effect=[0, 5, 6, 7, 10]), \
+                patch.object(board, "focus") as focus:
+            board.watch(screen, False, sidebar=True)
+        frames = [c.args for c in tree.draw.call_args_list]
+        self.assertEqual([len(f[1]) for f in frames], [1, 0, 1, 1, 0])
+        self.assertIn("已中断", frames[1][5])
+        self.assertEqual(frames[2][1][0]["state"], "submitted")
+        self.assertIn("已关闭", frames[3][5])
+        load.assert_called_once()
+        focus.assert_not_called()
+
     def test_sidebar_mode_is_exclusive(self):
         for other in ("--watch", "--json"):
             with self.subTest(other=other), patch.object(sys, "argv", ["board", "--sidebar", other]), \
@@ -120,7 +159,7 @@ class BoardTests(TestCase):
         self.assertEqual(stamp.call_count, 2)
         load.assert_called_once()
         sample.assert_not_called()
-        focus.assert_called_once_with(dict(self.row, live="-"))
+        focus.assert_called_once_with(dict(self.row, live="-", target="present", group_total=1))
         self.assertFalse(tree.details)
         anchor.assert_called_once_with()
         self.assertEqual(screen.getch.call_count, 6)

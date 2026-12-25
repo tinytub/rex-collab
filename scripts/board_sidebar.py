@@ -5,7 +5,8 @@ import os
 
 import board_ui as ui
 from board_tree import (ATTENTION, BOLD, CLOSED, DIM, SPINNER, Tree, elapsed,
-                        group_status, live_hint, report_caption, steps)
+                        group_state, group_total, live_hint, report_caption, steps,
+                        target_label)
 
 
 class Sidebar(Tree):
@@ -38,14 +39,27 @@ class Sidebar(Tree):
             self.page = self.top = 0
         if not self.moved and not self.details:
             self.selected = self.current or next(
-                (t for t in self.order if by_id[t]["state"] not in CLOSED), self.selected)
+                (t for t in self.order if by_id[t]["state"] not in CLOSED
+                 and not target_label(by_id[t])), self.selected)
         return groups
 
     def _ticket(self, row, width, now):
         task, state = row["task"], row["state"]
+        mark = target_label(row)
         hint = live_hint(row)
         end, caption = now, ""
-        if state in CLOSED:
+        if mark:
+            if mark != "状态未知" or state in CLOSED + ("reported",):
+                end = row.get("closed_at") or row.get("reported_at")
+            icon = {"已关闭": "–", "已中断": "×"}.get(mark, "?")
+            color = DIM if mark == "已关闭" else self.red if mark == "已中断" else self.yellow
+            if state in CLOSED:
+                evidence = row.get("evidence", "").splitlines()
+                result = ui.clean(evidence[0]) if evidence else ui.field(row, "result", "")
+            else:
+                result = ui.field(row, "result", "")
+            caption = "  ".join(part for part in (mark, result) if part)
+        elif state in CLOSED:
             end = row.get("closed_at")
             icon, color = ("✓", self.green) if state == "accepted" else ("–", DIM)
             evidence = row.get("evidence", "").splitlines()
@@ -61,7 +75,7 @@ class Sidebar(Tree):
         else:
             icon, color = SPINNER[int(now / 0.15) % len(SPINNER)], self.active
 
-        opened = self.expanded.get(task, state not in CLOSED + ("reported",))
+        opened = self.expanded.get(task, state not in CLOSED + ("reported",) and not mark)
         prefix = ("▾ " if opened else "▸ ") + icon + " "
         duration = elapsed(row.get("created"), end)
         if width < 16:
@@ -94,15 +108,18 @@ class Sidebar(Tree):
                 if ui.width(project) > width // 2:
                     project = os.path.basename(project.rstrip("/"))
                 title = project + " · " + ui.field(first, "team")
-            phase, count = group_status(group)
+            phase, count = group_state(group)
             name, color = {
                 "working": ("运行中", self.active), "submitted": ("已派发", self.yellow),
                 "review": ("待验收", self.yellow), "blocked": ("需处理", self.red),
-                "done": ("已结清", self.green),
+                "done": ("已结清", self.green), "closed": ("已关闭", DIM),
+                "interrupted": ("已中断", self.red), "unknown": ("状态未知", self.yellow),
             }[phase]
-            badge = f" {count}/{len(group)} {name}" if width >= 18 else ""
+            total = group_total(group)
+            badge = f" {count}/{total} {name}" if width >= 18 else ""
             # Keep every ticket in keyboard order. Entering an older group unfolds it.
-            historical = phase == "done" or (phase == "review" and run.get("started_at", 0) < newest)
+            historical = (phase in ("done", "closed", "interrupted")
+                          or (phase == "review" and run.get("started_at", 0) < newest))
             folded = historical and not any(r["task"] in (self.selected, self.current) for r in group)
             if lines and height >= 12:
                 lines.append([])
@@ -143,14 +160,14 @@ class Sidebar(Tree):
         status = "Project" if local else "All"
         if history:
             status += " · History"
-        keys = "↑↓ ←→ Space Info Enter Focus Esc Back Q"
+        keys = "↑↓ ←→ Space Info Enter Focus Esc Back H Q"
         planning = [[("● " + ui.field(run, "title") + " · planning", self.active)]
                     for key, run in runs.items() if key not in groups and run.get("phase") == "planning"
                     and (not local or run.get("project") == os.getcwd())]
         if self.details:
             row = next(r for r in rows if r["task"] == self.selected)
             lines, status = self._details(row, runs.get(row.get("run_id"), {}), history, width, height)
-            keys = "↑↓ PgUp/PgDn Space/Esc Back Q"
+            keys = "↑↓ PgUp/PgDn Space/Esc Back H Q"
         elif groups:
             lines = []
             if height >= 16 and width >= 22:
@@ -162,7 +179,7 @@ class Sidebar(Tree):
             if ui.width(status) + 9 <= width:
                 status += "  Tab H R"
             if ui.width(keys) > width:
-                keys = "↑↓ ←→ Space Enter Esc Back Q"
+                keys = "↑↓ ←→ Space Enter Esc H Q"
         else:
             lines = planning[:height] or [[("No tickets.", DIM)]]
             keys = "Tab Scope  H History Esc Back Q"

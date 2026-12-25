@@ -10,6 +10,7 @@ SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 HOLD = 2
 CLOSED = ("accepted", "resolved")
 ATTENTION = ("blocked", "failed", "uncertain")
+REPORTED = CLOSED + ("reported", "blocked", "failed")
 DIM, BOLD = curses.A_DIM, curses.A_BOLD
 
 
@@ -82,8 +83,45 @@ def report_caption(row):
     return "review  " + summary if summary else "已回报，待验收"
 
 
+def target_label(row):
+    """Mark a row whose original Rex target is gone or cannot be verified."""
+    target = row.get("target", "present")
+    if target == "closed":
+        return "已关闭" if row["state"] in REPORTED else "已中断"
+    if target == "unknown":
+        return "状态未知"
+    return ""
+
+
+def group_total(group):
+    return group[0].get("group_total", len(group))
+
+
+def target_group(group):
+    """Keep unresolved targets visible when the remaining panes are settled."""
+    present = [row for row in group if row.get("target", "present") == "present"]
+    if not group or any(row["state"] not in CLOSED for row in present):
+        return None
+    unknown = sum(row.get("target") == "unknown" for row in group)
+    if unknown:
+        return "unknown", unknown
+    interrupted = sum(row["state"] not in REPORTED for row in group)
+    if interrupted:
+        return "interrupted", interrupted
+    if len(present) < len(group):
+        return "closed", len(group) - len(present)
+    return None
+
+
+def group_state(group):
+    summary = target_group(group)
+    if summary:
+        return summary
+    return group_status([row for row in group if not target_label(row)])
+
+
 def live_hint(row):
-    if row["state"] in CLOSED + ATTENTION + ("reported",):
+    if target_label(row) or row["state"] in CLOSED + ATTENTION + ("reported",):
         return ""
     return {"blocked": "waiting for input", "error": "error", "offline": "offline",
             "inspect": "inspect", "done": "checking receipt", "idle": "idle",
@@ -164,8 +202,19 @@ class Tree:
         selected = task == self.selected
         hint = live_hint(row)
         closed = state in CLOSED
+        mark = target_label(row)
         end = now
-        if closed:
+        if mark == "已关闭":
+            end = row.get("closed_at") or row.get("reported_at")
+            icon, color = "–", DIM
+        elif mark == "已中断":
+            end = row.get("closed_at") or row.get("reported_at")
+            icon, color = "×", self.red
+        elif mark == "状态未知":
+            if closed or state == "reported":
+                end = row.get("closed_at") or row.get("reported_at")
+            icon, color = "?", self.yellow
+        elif closed:
             end = row.get("closed_at")
             icon, color = ("✓", self.green) if state == "accepted" else ("–", DIM)
         elif state == "reported":
@@ -178,7 +227,8 @@ class Tree:
         else:
             icon, color = SPINNER[int(now / 0.15) % len(SPINNER)], self.active
         recent = closed and end is not None and now - end < HOLD
-        opened = self.expanded.get(task, not closed or recent or (selected and self.moved))
+        settled = closed or mark in ("已关闭", "已中断")
+        opened = self.expanded.get(task, not settled or recent or (selected and self.moved))
         prefix = f" ╰─ {icon}  "
         duration = elapsed(row.get("created"), end).rjust(7) + ("  " if opened else " ›")
         agent = ui.field(row, "role") + " · " + ui.field(row, "cli")
@@ -205,13 +255,16 @@ class Tree:
             result = ui.clean(evidence[0]) if evidence else ""
         else:
             result = ui.field(row, "result", "")
-        if closed or state == "reported" or state in ATTENTION or result or hint:
-            label = "" if state == "accepted" else hint or state
-            text = "  ".join(part for part in (label, result) if part) or state
+        if mark or closed or state == "reported" or state in ATTENTION or result or hint:
+            label = mark or ("" if state == "accepted" else hint or state)
+            text = "  ".join(part for part in (label, result) if part) or label or state
             yield [(" │  ", DIM), (f"{icon}  {text}", color)]
 
     def _details(self, row, run, history, width, height):
         lines = ui.detail_lines(row, ui.row_fields(row), True, history, width)
+        mark = target_label(row)
+        if mark:
+            lines[:0] = ui.wrap(f"Target: {row.get('target')} · {mark}", width)
         if row.get("result"):
             lines.extend(ui.wrap("Result: " + ui.field(row, "result"), width))
         if row.get("evidence") and not history:
@@ -282,11 +335,20 @@ class Tree:
         if not title:
             title = ui.field(first, "run_id", "") or f"{ui.field(first, 'project')} · {ui.field(first, 'team')}"
         accepted = sum(r["state"] == "accepted" for r in group)
-        pending = sum(r["state"] == "reported" for r in group)
-        running = sum(r["state"] not in CLOSED + ATTENTION + ("reported",) and not live_hint(r) for r in group)
-        closed = all(r["state"] in CLOSED for r in group)
-        badge = phase_label(run.get("phase"), running, pending, closed)
-        color = self.green if badge == "✓ done" else self.active if running else self.yellow
+        live = [r for r in group if not target_label(r)]
+        pending = sum(r["state"] == "reported" for r in live)
+        running = sum(r["state"] not in CLOSED + ATTENTION + ("reported",) and not live_hint(r) for r in live)
+        closed = all(r["state"] in CLOSED for r in live)
+        total = group_total(group)
+        summary = target_group(group)
+        if summary:
+            phase, count = summary
+            name, color = {"closed": ("已关闭", DIM), "interrupted": ("已中断", self.red),
+                           "unknown": ("状态未知", self.yellow)}[phase]
+            badge = f"{count}/{total} {name}"
+        else:
+            badge = phase_label(run.get("phase"), running, pending, closed)
+            color = self.green if badge == "✓ done" else self.active if running else self.yellow
         framed = w >= 44 and h >= 9
         width = min(96, w - 6) if framed else w - 1
         x = (w - width) // 2 if framed else 0
@@ -315,7 +377,7 @@ class Tree:
         ui.put(screen, start, x, ui.clip(" ●  " + title, width - ui.width(badge) - 1), BOLD)
         ui.put(screen, start, x + width - ui.width(badge), badge, BOLD | color)
         if body_y > start + 1:
-            subtitle = f" │  {len(group)} task" + ("s" if len(group) != 1 else "")
+            subtitle = f" │  {total} task" + ("s" if total != 1 else "")
             if pending:
                 subtitle += f" · {pending} awaiting review"
             ui.put(screen, start + 1, x, ui.clip(subtitle, width - len(position)), DIM)
@@ -335,7 +397,7 @@ class Tree:
         scope = "Project" if local else "All"
         if history:
             scope += " · History"
-        totals = f" {elapsed(started, end)}   {accepted}/{len(group)} accepted   {scope}   {self.selected}"
+        totals = f" {elapsed(started, end)}   {accepted}/{total} accepted   {scope}   {self.selected}"
         footer = bottom + int(framed)
         ui.put(screen, footer, x, ui.clip(ui.clean(message) or totals, width), BOLD)
         keys = "PgUp/PgDn Page" if self.details else "←→ Fold/Open"
@@ -343,5 +405,5 @@ class Tree:
         if ui.width(legend) > width:
             legend = f" ↑↓  {keys}  Space Details  Enter Focus  Tab  H  R  Q"
         if ui.width(legend) > width:
-            legend = " ↑↓ PgUp/PgDn Space Q" if self.details else " ↑↓ ←→ Space Enter Tab H R Q"
+            legend = " ↑↓ PgUp/PgDn Space H Q" if self.details else " ↑↓ ←→ Space Enter Tab H R Q"
         ui.put(screen, footer + 1, x, ui.clip(legend, width), DIM)

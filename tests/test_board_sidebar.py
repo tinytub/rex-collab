@@ -175,6 +175,50 @@ class SidebarTests(unittest.TestCase):
         self.view.key(curses.KEY_RIGHT)
         self.assertIn("online", self.frame())
 
+    def test_closed_targets_fold_in_history_with_original_totals(self):
+        self.runs["a"]["started_at"] = 100
+        self.runs["b"]["started_at"] = 90
+        self.rows[0].update(state="reported", reported_at=116, result="旧结果", target="closed",
+                            group_total=3, live="-")
+        self.rows[2].update(state="submitted", target="closed", group_total=3, live="-")
+        self.rows[1].update(state="acknowledged", live="-")
+        body = self.frame(history=True)
+        for text in ("▸ 侧栏", "1/3 已中断", "运行中"):
+            self.assertIn(text, body)
+        for text in ("first", "third", "待验收", "review  旧结果"):
+            self.assertNotIn(text, body)
+        self.view.key(curses.KEY_UP)
+        body = self.frame(history=True)
+        for text in ("▾ 侧栏", "1/3 已中断", "已关闭  旧结果", "已中断", "second"):
+            self.assertIn(text, body)
+        self.assertNotIn("待验收", body)
+        self.assertNotIn("review  旧结果", body)
+        header = next(line for line in self.screen.lines() if "侧栏" in line)
+        self.assertNotIn("运行中", header)
+        for caption in ("已关闭  旧结果", "已中断"):
+            line = next(line for line in self.screen.lines() if caption in line)
+            self.assertFalse(any(ch in line for ch in "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"))
+        self.view.key(ord(" "))
+        self.assertIn("Target: closed · 已中断", self.frame(history=True))
+
+    def test_unknown_sibling_does_not_imply_group_completion(self):
+        self.rows = [self.rows[0], dict(self.rows[2], target="unknown")]
+        body = self.frame()
+        self.assertIn("1/2 状态未知", body)
+        self.assertNotIn("已结清", body)
+
+    def test_unknown_target_is_marked_and_keeps_hidden_denominator(self):
+        self.rows = [make_row(task="U", role="solo", run_id="a", state="submitted",
+                              live="working", target="unknown", group_total=2)]
+        body = self.frame(history=True)
+        for text in ("1/2 状态未知", "solo", "状态未知", "H"):
+            self.assertIn(text, body)
+        self.assertNotIn("运行中", body)
+        self.assertNotIn("待验收", body)
+        self.assertFalse(any(ch in body for ch in "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"))
+        self.view.key(ord(" "))
+        self.assertIn("Target: unknown · 状态未知", self.frame(history=True))
+
     def test_unicode_control_characters_and_tiny_windows(self):
         self.runs["a"]["title"] = "协作\x07\n标题"
         self.rows[2].update(role="中文\x1b成员", scope="范围" * 30)

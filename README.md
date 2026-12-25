@@ -49,11 +49,13 @@ Press Ctrl+A then T to toggle the current window's right sidebar. It reads the r
 
 The sidebar marks the current work pane with ◉. The highlight is your jump target. Moving, folding or opening details keeps that ticket selected across refreshes. Press R after splitting a pane to refresh the layout. Multi-pane windows check focus every five seconds.
 
+The sidebar and floating board check pane IDs across sessions every five seconds. Closing a pane or retiring a session hides its missing targets without changing ticket state. H toggles history. Space still shows the report, but Enter cannot jump to a closed pane. If the lookup fails, visible tickets stay on screen with an unknown target. An interrupted assignment briefly shows a notice.
+
 Each group counts its own tickets. Reported tickets await review even if the coordinator still lists the run as working. Missing summaries show a review notice. Older review groups and closed groups collapse to one line unless they contain the selection or current pane. Use Up/Down to enter and expand them.
 
 Run `rex do -s "$sid" rex_collab_sidebar_enable --json` for all existing windows in one session. Repeat to cover manually added windows. Use `rex_collab_sidebar_disable` to close verified sidebars before team cleanup. Each window keeps its own selection. Add `--sidebar` to `create-team.py` for member windows. New team windows inherit an existing verified sidebar in the same session.
 
-In the tree, each run shows the goal, agent branches, recent progress and final summary. Accepted branches fold after two seconds. Manually expanded branches stay open. Finished runs stay visible for five minutes, then remain in history. Older tickets group by project and team. The text and JSON snapshots retain their original ticket filters.
+In the tree, each run shows the goal, agent branches, recent progress and final summary. Accepted branches fold after two seconds. Manually expanded branches stay open. Finished runs with open panes stay visible for five minutes, then remain in history. Older tickets group by project and team. The text and JSON snapshots retain their original ticket filters.
 
 The tree shows only the first line of verification evidence. Press Space for details. If this installation’s board is the last block in a dedicated session, cleanup stays pending. Quit the board with Q, then follow the [recovery steps](references/lifecycle.md) to close the empty session.
 

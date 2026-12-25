@@ -10,7 +10,7 @@ if __package__:
     from .test_board_ui import FakeScreen, make_row
 else:
     from test_board_ui import FakeScreen, make_row
-from board_tree import Tree, group_status, report_caption
+from board_tree import SPINNER, Tree, group_status, report_caption
 del sys.path[:2]
 
 
@@ -238,6 +238,34 @@ class TreeTests(unittest.TestCase):
         self.assertEqual(report_caption({"result": "  ok\n\x1b[0m done  "}), "review  ok [0m done")
         self.assertEqual(report_caption({"result": " \n\x07 "}), "已回报，待验收")
         self.assertEqual(report_caption({}), "已回报，待验收")
+
+    def test_closed_and_unknown_targets_keep_results_and_original_totals(self):
+        for row in self.rows:
+            row.update(target="closed", group_total=5, live="-")
+        self.rows[0].update(state="reported", reported_at=103, result="原票结果")
+        self.rows[1].update(state="submitted")
+        self.rows[2].update(state="submitted")
+        body = self.frame(now=110, history=True)
+        for text in ("2/5 已中断", "5 tasks", "0/5 accepted", "已关闭  原票结果", "已中断"):
+            self.assertIn(text, body)
+        for text in ("review", "running", "paused", "◷"):
+            self.assertNotIn(text, body)
+        self.assertFalse(any(ch in body for ch in SPINNER))
+        self.assertEqual(self.screen.line(self.location("agent-0")).split("╰─ ")[1][0], "–")
+        self.assertEqual(self.screen.line(self.location("agent-1")).split("╰─ ")[1][0], "×")
+        for row in self.rows:
+            row.update(state="reported", reported_at=103, result="ok")
+        body = self.frame(now=110, history=True)
+        self.assertIn("3/5 已关闭", body)
+        for row in self.rows:
+            row.update(target="unknown", state="submitted", live="working", result="")
+        body = self.frame()
+        self.assertIn("3/5 状态未知", body)
+        self.assertIn("状态未知", body)
+        self.assertNotIn("review", body)
+        self.assertFalse(any(ch in body for ch in SPINNER))
+        self.tree.key(ord(" "))
+        self.assertIn("Target: unknown · 状态未知", self.frame())
 
     def test_narrow_chinese_and_control_characters_without_colors(self):
         with patch("curses.has_colors", return_value=False):
