@@ -4,10 +4,11 @@ import os
 from pathlib import Path
 import sys
 from unittest import TestCase
-from unittest.mock import Mock, patch
+from unittest.mock import ANY, Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import board
+import board_sidebar
 sys.path.pop(0)
 
 
@@ -43,7 +44,7 @@ class BoardTests(TestCase):
             with self.assertRaises(ValueError):
                 board.focus(self.row)
             run.assert_not_called()
-        with patch.dict(os.environ, REX_BOARD_CLIENT="client:local", REX_BOARD_SESSION="session:other"), \
+        with patch.dict(os.environ, clear=True, REX_BOARD_CLIENT="client:local", REX_BOARD_SESSION="session:other"), \
                 patch.object(board.data, "verify_target", return_value="window:team"), patch("subprocess.run") as run:
             board.focus(self.row)
             self.assertEqual([c.args[0][2:] for c in run.call_args_list], [
@@ -51,7 +52,7 @@ class BoardTests(TestCase):
                 ["focus", "-s", "session:target", "block:target"]])
 
     def test_replaced_process_during_session_selection_is_not_focused(self):
-        with patch.dict(os.environ, REX_BOARD_SESSION="session:other"), \
+        with patch.dict(os.environ, clear=True, REX_BOARD_SESSION="session:other"), \
                 patch.object(board.data, "verify_target", side_effect=["window:team", ValueError("Process changed")]), \
                 patch("subprocess.run") as run:
             with self.assertRaisesRegex(ValueError, "Process changed"):
@@ -60,7 +61,7 @@ class BoardTests(TestCase):
             self.assertIn("session.select", run.call_args.args[0])
 
     def test_moved_block_is_not_focused_in_another_window(self):
-        with patch.dict(os.environ, REX_BOARD_SESSION="session:other"), \
+        with patch.dict(os.environ, clear=True, REX_BOARD_SESSION="session:other"), \
                 patch.object(board.data, "verify_target", side_effect=["window:team", "window:other"]), \
                 patch("subprocess.run") as run:
             with self.assertRaisesRegex(ValueError, "Target moved"):
@@ -91,3 +92,254 @@ class BoardTests(TestCase):
         self.assertEqual(len(board.tree_rows(rows, {}, runs, False, None, 400)), 2)
         self.assertEqual(len(board.tree_rows(rows, {}, runs, False, None, 401)), 1)
         self.assertEqual(len(board.tree_rows(rows, {}, runs, True, None, 401)), 2)
+
+    def test_sidebar_mode_is_exclusive(self):
+        for other in ("--watch", "--json"):
+            with self.subTest(other=other), patch.object(sys, "argv", ["board", "--sidebar", other]), \
+                    patch("sys.stderr", new_callable=io.StringIO), self.assertRaises(SystemExit) as error:
+                board.main()
+            self.assertEqual(error.exception.code, 2)
+        with patch.object(sys, "argv", ["board", "--sidebar", "--history"]), patch("curses.wrapper") as wrapper:
+            board.main()
+            wrapper.assert_called_once_with(board.watch, True, True)
+
+    def test_sidebar_stays_after_focus_and_collapses_details_before_returning(self):
+        screen = Mock()
+        screen.getmaxyx.return_value = (24, 40)
+        screen.getch.side_effect = [-1, 10, 32, 27, 27, ord("Q")]
+        tree = board_sidebar.Sidebar()
+        with patch.object(board_sidebar, "Sidebar", return_value=tree), \
+                patch.object(board.data, "load_tasks", return_value=[self.row]) as load, \
+                patch.object(board.data, "load_runs", return_value={}), \
+                patch.object(board.data, "registry_stamp", return_value=[1]) as stamp, \
+                patch.object(board.time, "monotonic", side_effect=[0, 1, 1.1, 1.2, 1.3, 1.4]), \
+                patch.object(board.data, "sample") as sample, patch.object(board, "focus") as focus, \
+                patch.object(board, "focus_anchor") as anchor:
+            board.watch(screen, False, sidebar=True)
+        screen.timeout.assert_called_once_with(1000)
+        self.assertEqual(stamp.call_count, 2)
+        load.assert_called_once()
+        sample.assert_not_called()
+        focus.assert_called_once_with(dict(self.row, live="-"))
+        self.assertFalse(tree.details)
+        anchor.assert_called_once_with()
+        self.assertEqual(screen.getch.call_count, 6)
+
+    def test_stale_sidebar_blocks_enter_but_handles_anchor_failure(self):
+        screen = Mock()
+        screen.getch.side_effect = [ord("r"), 10, 27, ord("r"), 27, ord("q")]
+        tree = Mock(selected="R1", details=False)
+        with patch.object(board_sidebar, "Sidebar", return_value=tree), \
+                patch.object(board.data, "registry_stamp", side_effect=[[1], ValueError("stale"), [2]]), \
+                patch.object(board.time, "monotonic", return_value=1), \
+                patch.object(board.data, "load_tasks", return_value=[self.row]), \
+                patch.object(board.data, "load_runs", return_value={}), \
+                patch.object(board, "focus") as focus, \
+                patch.object(board, "focus_anchor", side_effect=ValueError("Anchor unavailable")) as anchor:
+            board.watch(screen, False, sidebar=True)
+        focus.assert_not_called()
+        self.assertEqual(anchor.call_count, 2)
+        self.assertEqual(tree.draw.call_args.args[5], "Anchor unavailable")
+
+
+class SidebarMemberTests(TestCase):
+    def setUp(self):
+        self.session = "session:00000000-0000-0000-0000-000000000001"
+        self.window = "window:00000000-0000-0000-0000-000000000002"
+        self.sidebar = "block:00000000-0000-0000-0000-000000000003"
+        self.anchor = "block:00000000-0000-0000-0000-000000000004"
+        self.other = "block:00000000-0000-0000-0000-000000000005"
+        self.overlay = "block:00000000-0000-0000-0000-000000000006"
+
+    def pane(self, bid, flavor="com.superlogical.terminal.shell"):
+        return dict(block_id=bid, flavor=flavor)
+
+    def view(self, blocks, focused, layers=(), session=None, window=None):
+        return dict(session_id=session or self.session, windows=[
+            dict(window_id=window or self.window, focused_block_id=focused, layers=[
+                dict(kind="tiled", blocks=blocks), *layers]),
+            dict(window_id="window:00000000-0000-0000-0000-000000000009", focused_block_id=self.other,
+                 layers=[dict(kind="tiled", blocks=[self.pane(self.other)])]),
+        ])
+
+    def member(self, view, previous, anchor=None):
+        return board.sidebar_member(view, self.session, self.window, self.sidebar,
+                                    anchor or self.anchor, previous)
+
+    def test_same_window_focus_and_retention(self):
+        blocks = [self.pane(self.sidebar), self.pane(self.anchor), self.pane(self.other)]
+        self.assertEqual(self.member(self.view(blocks, self.other), self.anchor), ([self.anchor, self.other], self.other))
+        # The sidebar itself and floating or non-terminal focus keep the last work pane.
+        overlay = [dict(kind="floating", blocks=[self.pane(self.overlay)])]
+        cases = [
+            ("sidebar focused", self.view(blocks, self.sidebar), self.other, self.other),
+            ("overlay focused", self.view(blocks, self.overlay, overlay), self.other, self.other),
+            ("non-terminal focused", self.view(blocks + [self.pane(self.overlay, "com.superlogical.editor")],
+                                               self.overlay), self.other, self.other),
+            ("other window focused", self.view(blocks, "block:00000000-0000-0000-0000-000000000009"),
+             self.other, self.other),
+            ("closed previous", self.view(blocks, self.sidebar), self.overlay, self.anchor),
+            ("single member", self.view([self.pane(self.sidebar), self.pane(self.anchor)], self.sidebar),
+             self.anchor, self.anchor),
+            ("no member", self.view([self.pane(self.sidebar)], self.sidebar), None, None),
+        ]
+        for reason, view, previous, expected in cases:
+            with self.subTest(reason=reason):
+                self.assertEqual(self.member(view, previous)[1], expected)
+
+    def test_rejects_other_session_or_invalid_layout(self):
+        blocks = [self.pane(self.sidebar), self.pane(self.anchor)]
+        for reason, view in [
+            ("wrong session", self.view(blocks, self.anchor, session="session:00000000-0000-0000-0000-00000000000a")),
+            ("window missing", self.view(blocks, self.anchor, window="window:00000000-0000-0000-0000-00000000000b")),
+            ("sidebar missing", self.view([self.pane(self.anchor)], self.anchor)),
+            ("duplicate block", self.view(blocks + [self.pane(self.anchor)], self.anchor)),
+            ("malformed", dict(session_id=self.session, windows=[dict(window_id=self.window, layers=None)])),
+        ]:
+            with self.subTest(reason=reason):
+                with self.assertRaises(ValueError):
+                    self.member(view, self.anchor)
+
+    def watch_sidebar(self, views, monotonic, env, first_key=-1):
+        screen = Mock()
+        screen.getmaxyx.return_value = (24, 40)
+        screen.getch.side_effect = [first_key, -1, ord("q")]
+        seen = []
+        tree = Mock(selected=None, details=False)
+        tree.draw.side_effect = lambda *args: seen.append(tree.current_member)
+        read = Mock(side_effect=[json.dumps(v) for v in views])
+        with patch.dict(os.environ, env, clear=True), patch.dict(board.data.life, read=read), \
+                patch.object(board_sidebar, "Sidebar", return_value=tree), \
+                patch.object(board.data, "load_tasks", return_value=[]), \
+                patch.object(board.data, "load_runs", return_value={}), \
+                patch.object(board.data, "registry_stamp", return_value=[1]), \
+                patch.object(board.time, "monotonic", side_effect=monotonic):
+            board.watch(screen, False, sidebar=True)
+        return read, seen
+
+    def test_single_member_is_set_once_without_polling(self):
+        env = dict(REX_BOARD_SESSION=self.session, REX_BOARD_WINDOW=self.window,
+                   REX_BLOCK=self.sidebar, REX_SIDEBAR_ANCHOR=self.anchor)
+        view = self.view([self.pane(self.sidebar), self.pane(self.anchor)], self.anchor)
+        read, seen = self.watch_sidebar([view], [0, 1, 2], env)
+        self.assertEqual(read.call_count, 1)
+        self.assertEqual(read.call_args.args[1:], ("session", "inspect", self.session, "--json"))
+        self.assertEqual(seen, [self.anchor, self.anchor, self.anchor])
+
+    def test_multiple_members_are_polled_slowly(self):
+        env = dict(REX_BOARD_SESSION=self.session, REX_BOARD_WINDOW=self.window,
+                   REX_BLOCK=self.sidebar, REX_SIDEBAR_ANCHOR=self.anchor)
+        blocks = [self.pane(self.sidebar), self.pane(self.anchor), self.pane(self.other)]
+        views = [self.view(blocks, self.anchor), self.view(blocks, self.other)]
+        read, seen = self.watch_sidebar(views, [0, 1, 5], env)
+        self.assertEqual(read.call_count, 2)
+        self.assertEqual(seen, [self.anchor, self.anchor, self.other])
+
+        single = self.view(blocks[:2], self.anchor)
+        read, seen = self.watch_sidebar([single, views[1]], [0, 1, 2], env, ord("r"))
+        self.assertEqual(seen, [self.anchor, self.other, self.other])
+
+    def test_missing_sidebar_env_clears_member(self):
+        read, seen = self.watch_sidebar([], [0, 1, 2], {})
+        read.assert_not_called()
+        self.assertEqual(seen, [None, None, None])
+        env = dict(REX_BLOCK=self.sidebar, REX_SIDEBAR_ANCHOR=self.anchor)
+        read, seen = self.watch_sidebar([], [0, 1, 2], env)
+        read.assert_not_called()
+        self.assertEqual(seen, [self.anchor, self.anchor, self.anchor])
+
+
+class BoardRoutingTests(TestCase):
+    def setUp(self):
+        self.origin = "session:00000000-0000-0000-0000-000000000001"
+        self.bid = "block:00000000-0000-0000-0000-000000000002"
+        self.owner = "client:00000000-0000-0000-0000-000000000003"
+        self.row = dict(session="session:00000000-0000-0000-0000-000000000004",
+                        member="block:00000000-0000-0000-0000-000000000005")
+        self.window = "window:00000000-0000-0000-0000-000000000006"
+        self.enterContext(patch.dict(os.environ, clear=True, REX_BOARD_SESSION=self.origin, REX_BLOCK=self.bid,
+                                     REX_BOARD_CLIENT="client:00000000-0000-0000-0000-000000000007",
+                                     REX_CLIENT="client:00000000-0000-0000-0000-000000000008"))
+        self.read = Mock()
+        self.enterContext(patch.dict(board.data.life, read=self.read))
+        self.enterContext(patch.object(board.data, "verify_target", return_value=self.window))
+        self.run = self.enterContext(patch("subprocess.run"))
+
+    def test_cross_session_uses_block_owner_over_stale_clients(self):
+        self.assert_selects_target()
+
+    def assert_selects_target(self):
+        self.read.return_value = json.dumps(dict(session_id=self.origin, block=dict(block_id=self.bid, owner=self.owner)))
+        board.focus(self.row)
+        self.read.assert_called_once_with(ANY, "block", "inspect", self.bid, "-s", self.origin, "--json")
+        self.assertEqual([c.args[0][2:] for c in self.run.call_args_list], [
+            ["-C", self.owner, "do", "session.select", "session_id=" + self.row["session"], "window_id=" + self.window],
+            ["focus", "-s", self.row["session"], self.row["member"]]])
+
+    def test_cross_session_rejects_unverified_owner(self):
+        for reason, session, block in [
+            ("missing owner", self.origin, dict(block_id=self.bid)),
+            ("short owner", self.origin, dict(block_id=self.bid, owner="client:00000000")),
+            ("wrong owner type", self.origin, dict(block_id=self.bid, owner=self.bid)),
+            ("wrong session", self.row["session"], dict(block_id=self.bid, owner=self.owner)),
+            ("wrong block", self.origin, dict(block_id=self.row["member"], owner=self.owner)),
+        ]:
+            with self.subTest(reason=reason):
+                self.read.return_value = json.dumps(dict(session_id=session, block=block))
+                with self.assertRaises(ValueError):
+                    board.focus(self.row)
+                self.run.assert_not_called()
+
+    def test_same_session_skips_owner_lookup_and_selection(self):
+        self.row["session"] = self.origin
+        os.environ["REX_BOARD_WINDOW"] = self.window
+        board.focus(self.row)
+        self.read.assert_not_called()
+        self.run.assert_called_once()
+        self.assertEqual(self.run.call_args.args[0][2:], ["focus", "-s", self.origin, self.row["member"]])
+
+    def test_same_session_different_window_selects_desktop_tab(self):
+        self.row["session"] = self.origin
+        os.environ["REX_BOARD_WINDOW"] = "window:00000000-0000-0000-0000-000000000009"
+        self.assert_selects_target()
+
+    def test_anchor_returns_only_to_the_same_window(self):
+        anchor = self.row["member"]
+        os.environ["REX_SIDEBAR_ANCHOR"] = anchor
+        sidebar = dict(block_id=self.bid)
+        main = dict(block_id=anchor)
+
+        def window(*blocks):
+            return dict(layers=[dict(kind="tiled", blocks=blocks)])
+
+        for reason, session, windows in [
+            ("wrong session", self.row["session"], [window(sidebar, main)]),
+            ("moved", self.origin, [window(sidebar), window(main)]),
+            ("gone", self.origin, [window(sidebar)]),
+            ("missing sidebar", self.origin, [window(main)]),
+            ("duplicate", self.origin, [window(sidebar, main), window(main)]),
+            ("invalid layout", self.origin, [dict(layers=None)]),
+        ]:
+            with self.subTest(reason=reason):
+                self.read.return_value = json.dumps(dict(session_id=session, windows=windows))
+                with self.assertRaises(ValueError):
+                    board.focus_anchor()
+                self.run.assert_not_called()
+
+        self.read.reset_mock()
+        self.read.return_value = json.dumps(dict(session_id=self.origin, windows=[window(sidebar, main)]))
+        board.focus_anchor()
+        self.read.assert_called_once_with(ANY, "session", "inspect", self.origin, "--json")
+        self.run.assert_called_once_with(["rex", "--autostart=false", "focus", "-s", self.origin, anchor],
+                                         capture_output=True, check=True, timeout=4)
+
+    def test_anchor_requires_distinct_full_ids_before_lookup(self):
+        os.environ["REX_SIDEBAR_ANCHOR"] = self.row["member"]
+        for name, value in [("REX_SIDEBAR_ANCHOR", ""), ("REX_SIDEBAR_ANCHOR", "block:short"),
+                            ("REX_SIDEBAR_ANCHOR", self.bid), ("REX_BLOCK", "block:short"),
+                            ("REX_BOARD_SESSION", "session:short")]:
+            with self.subTest(name=name, value=value), patch.dict(os.environ, {name: value}):
+                with self.assertRaises(ValueError):
+                    board.focus_anchor()
+        self.read.assert_not_called()
+        self.run.assert_not_called()

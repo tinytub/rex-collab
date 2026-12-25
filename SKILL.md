@@ -9,6 +9,10 @@ description: Coordinate Rex agents and host-native subagents. For authorized tea
 
 ## 只读任务看板
 
+按 Ctrl+A 再按 F 在侧栏和发起切换的窗格之间往返。新建 Codex 成员首票会尝试设置桌面标题 `[Rex] 协作组或项目 · 任务摘要`。run 标题和 scope 使用可公开展示的短句。命名失败不重派，不补改历史标题。
+
+本机已加载看板动作时，新建多成员团队用 `create-team.py --sidebar`。已有 Session 按用户指定范围用 `rex do -s "$sid" rex_collab_sidebar_enable --json`，检查每个窗口结果。只在回收本轮专用团队前用同范围的 `rex_collab_sidebar_disable` 收起自建侧栏，保留用户窗口和浮层。
+
 用户要求查看全局任务看板时，用 `python3 -B "$skill_dir/scripts/board.py" --json` 获取本机已登记 Rex 任务，按要求加 `--history`。只汇报授权范围。区分票据 `state` 和现场 `live`，不要用 `done` 推断已验收。交互入口和快捷键见[说明](README.zh-CN.md#只读任务看板)。
 
 已授权的多成员 Rex 协作按[协作记录协议](references/roster.md#run-lifecycle)使用同一 run_id。主控用 task.py run 登记简短目标和阶段，普通 send 携带 run_id，启动评审保留原票并用 --attach 关联。及时并行 resume 各票，按实际进展记录。验收依据首行写可展示的简短结论，全部结清后用 done 和 --summary 总结。仅查看时不创建或更新记录。

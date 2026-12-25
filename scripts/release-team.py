@@ -3,6 +3,7 @@
 import argparse
 from contextlib import contextmanager
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -88,6 +89,7 @@ class Setup:
         self.endpoint = endpoint
         self.cleanup = policy()
         self.team = secrets.token_hex(12)
+        self.started = int(time.time())
         self.keep = keep
         with registry() as (rows, _):
             self.previous = summary({b: r for b, r in rows.items()
@@ -97,6 +99,9 @@ class Setup:
         # A new setup supersedes every earlier release right, even if it later fails.
         with registry() as (rows, save):
             require(rows.get(bid, {}).get("state") != "exiting", "Inspect pending exit before reuse")
+            starts, commit = load_records("codex-starts.json")
+            if starts.pop(bid, None):
+                commit()
             row = rows.pop(bid, None)
             if row:
                 retain_session(rows, row["session"])
@@ -118,13 +123,22 @@ class Setup:
             else:
                 # A standby added by the same setup can be the last member out.
                 new_session = existing[0].get("session_label")
+        # Record under the creation lock. A later reuse must win even if
+        # finish() is delayed while waiting for the CLI to become ready.
+        starts, commit = load_records("codex-starts.json")
+        for bid in list(starts):
+            if starts[bid]["started"] < self.started - 86400:
+                del starts[bid]
+        for bid in bids:
+            full_id(bid, "block")
+            require(bid not in rows, "Duplicate created block")
+            starts[bid] = dict(team=self.team, session=sid, role=None, started=self.started)
+        commit()
         if self.keep:
             if existing:
                 save()
             return
         for bid in bids:
-            full_id(bid, "block")
-            require(bid not in rows, "Duplicate created block")
             rows[bid] = dict(team=self.team, session=sid, endpoint=self.endpoint,
                              cleanup=self.cleanup, state="incomplete", role=None, task=None,
                              project=os.getcwd(), created=int(time.time()))
@@ -172,6 +186,18 @@ class Setup:
                 if rows.get(bid, {}).get("team") == self.team:
                     rows[bid].update(item)
             save()
+            # A naming permit carries no release rights, including for --keep.
+            fresh = {bid: role for role, bid in result["blocks"].items()
+                     if bid in result["added"] and Path(specs[role]["command"][0]).name == "codex"}
+            starts, commit_starts = load_records("codex-starts.json")
+            for bid in result["added"]:
+                if starts.get(bid, {}).get("team") != self.team:
+                    continue
+                if bid in fresh:
+                    starts[bid]["role"] = fresh[bid]
+                else:
+                    del starts[bid]
+            commit_starts()
             if "review" in result:
                 # Review prompts were submitted as startup arguments. Never send them again.
                 tasks, commit = load_records("tasks.json")
@@ -182,6 +208,8 @@ class Setup:
                                          project=os.getcwd(), endpoint=self.endpoint, created=int(time.time()),
                                          baseline=result["review"]["base"], scope="Independent Git diff review",
                                          check="Verdict and evidence", writes=[], state="submitted", delivery="startup")
+                    if bid in fresh:
+                        tasks[ticket]["digest"] = hashlib.sha256(specs[role]["command"][-1].encode()).hexdigest()
                 commit()
             current = {b: r for b, r in rows.items() if r["team"] == self.team}
             result["lifecycle"] = dict(team=self.team, cleanup=self.cleanup, members=summary(current),
@@ -327,21 +355,45 @@ def release(row, bid, task, action, save):
     return "closed"
 
 
-def board_only(deadline, sid, windows, blocks):
-    if len(windows) != 1 or len(blocks) != 1:
-        return False
-    visible = [(layer["kind"], block) for layer in windows[0]["layers"] for block in layer["blocks"]]
-    if len(visible) != 1:
-        return False
-    kind, block = visible[0]
-    if (kind != "floating" or block["label"] != "rex-collab-board"
-            or block["block_id"] != blocks[0]["block_id"]):
-        return False
-    proc = process(deadline, sid, full_id(block["block_id"], "block"))
+def board_process(deadline, sid, bid, sidebar):
+    proc = process(deadline, sid, full_id(bid, "block"))
     if not proc or not re.fullmatch(r"python[0-9.]*", proc["name"], re.I) or not proc.get("script"):
         return False
     script = Path(proc["script"])
-    return script.is_absolute() and script.resolve() == Path(__file__).with_name("board.py").resolve()
+    if not script.is_absolute() or script.resolve() != Path(__file__).with_name("board.py").resolve():
+        return False
+    if not sidebar:
+        return True
+    # Both modes run board.py. Check the foreground command as in integrations/board.lua.
+    pid = proc.get("pid")
+    if type(pid) is not int or pid <= 0 or not proc.get("path"):
+        return False
+    if not re.fullmatch(r"python(?:3(?:\.\d+)*)?", Path(proc["path"]).name, re.I):
+        return False
+    result = subprocess.run(["/bin/ps", "-ww", "-p", str(pid), "-o", "command="],
+                            capture_output=True, text=True, timeout=deadline - time.monotonic())
+    return result.returncode == 0 and result.stdout.rstrip() == f"{proc['path']} -B {proc['script']} --sidebar"
+
+
+def board_only(deadline, sid, windows, blocks):
+    panes = {}
+    has_board = False
+    for window in windows:
+        visible = [(layer["kind"], block) for layer in window["layers"] for block in layer["blocks"]]
+        if not visible:
+            return False
+        for kind, block in visible:
+            bid = block["block_id"]
+            if bid in panes:
+                return False
+            if not has_board and kind == "floating" and block.get("label") == "rex-collab-board":
+                has_board = True
+            elif kind != "tiled" or block.get("label") != "rex-collab-sidebar":
+                return False
+            panes[bid] = kind
+    if len(panes) != len(blocks) or panes.keys() != {block["block_id"] for block in blocks}:
+        return False
+    return all(board_process(deadline, sid, bid, sidebar=kind == "tiled") for bid, kind in panes.items())
 
 
 def empty_revision(deadline, row):

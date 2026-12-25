@@ -34,6 +34,32 @@ class TaskTests(RexFixture):
         self.screen = "Welcome\n────\n❯\n────\nstatus"
         self.status["state"] = "idle"
 
+    def test_naming_requires_one_fresh_launch_even_for_borrowed_panes(self):
+        row = dict(self.data, cli="codex", digest="verified")
+        with patch.dict(task.titles, name_thread=lambda *args: {"status": "named"}):
+            self.assertIsNone(task.name_new_codex(row))
+            self.setup.reuse(BID)
+            setup = life.Setup(self.endpoint, True)
+            with setup.creating() as record:
+                record(SID, [BID])
+            result = dict(session_id=SID, blocks={"api": BID}, added=[BID])
+            spec = dict(command=["/bin/codex"], cwd=os.getcwd())
+            setup.finish(result, {"dev": [{"block": dict(label="api", options=spec)}]})
+            self.assertFalse(result["lifecycle"]["members"])
+            self.assertIsNone(task.name_new_codex(row))
+            row["team"] = setup.team
+            self.assertEqual(task.name_new_codex(row), {"status": "named"})
+            self.assertIsNone(task.name_new_codex(row))
+            for reuse_before_finish in (True, False):
+                with setup.creating() as record:
+                    record(SID, [BID])
+                if reuse_before_finish:
+                    self.setup.reuse(BID)
+                setup.finish(result, {"dev": [{"block": dict(label="api", options=spec)}]})
+                if not reuse_before_finish:
+                    self.setup.reuse(BID)
+                self.assertIsNone(task.name_new_codex(row))
+
     def test_concurrent_send_and_conflicting_replay(self):
         with ThreadPoolExecutor(2) as pool:
             results = list(pool.map(task.send, [self.data, self.data]))

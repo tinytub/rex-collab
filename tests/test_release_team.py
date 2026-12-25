@@ -20,6 +20,9 @@ spec.loader.exec_module(life)
 SID = "session:00000000-0000-0000-0000-000000000001"
 BID = "block:00000000-0000-0000-0000-000000000002"
 OLD = "block:00000000-0000-0000-0000-000000000003"
+SIDE = "block:00000000-0000-0000-0000-000000000004"
+SECOND = "block:00000000-0000-0000-0000-000000000005"
+BOARD_SCRIPT = str(Path(life.__file__).with_name("board.py"))
 TICKET = ("--task", BID, "R1")
 SCREEN = "❯ [R1] work\n⏺ [R1 DONE] validated\n────\n❯\n────\nstatus"
 
@@ -107,6 +110,9 @@ class SessionTests(RexFixture):
         self.kills = 0
         self.detached = []
         self.after_exit = []
+        self.boards = {}
+        self.ps = self.enterContext(patch.object(life.subprocess, "run"))
+        self.ps.return_value = life.subprocess.CompletedProcess([], 0, f"/bin/python3 -B {BOARD_SCRIPT} --sidebar\n")
         self.vanish = True
         self.setup = life.Setup(self.endpoint, False)
         with patch.dict(team.lifecycle, Setup=lambda *args: self.setup), \
@@ -127,6 +133,9 @@ class SessionTests(RexFixture):
             return '{"sessions":[]}'
         if args == ("block", "ls", "-s", SID, "--json"):
             return json.dumps(dict(blocks=self.detached))
+        if args[-1] == "process" and args[-2] in self.boards:
+            self.assertEqual(args[:-2], ("block", "call", "-s", SID, "-b"))
+            return json.dumps(dict(foreground=self.boards[args[-2]]))
         value = super().rex(deadline, *args)
         if args[0] == "send":
             self.view["windows"] = self.after_exit
@@ -176,14 +185,80 @@ class SessionTests(RexFixture):
         board = dict(block_id=OLD, label="rex-collab-board")
         self.after_exit = [dict(layers=[dict(kind="tiled", blocks=[]), dict(kind="floating", blocks=[board])])]
         self.detached.append(board)
-        proc = dict(name="Python", script=str(Path(life.__file__).with_name("board.py")))
-        original = life.process
+        self.boards[OLD] = dict(name="Python", script=BOARD_SCRIPT)
+        return self.boards[OLD]
 
-        def process(deadline, sid, bid):
-            return proc if bid == OLD else original(deadline, sid, bid)
+    def add_sidebar(self, bid=SIDE):
+        sidebar = dict(block_id=bid, label="rex-collab-sidebar")
+        self.after_exit.append(dict(layers=[dict(kind="tiled", blocks=[sidebar])]))
+        self.detached.insert(0, sidebar)
+        self.boards[bid] = dict(name="Python", script=BOARD_SCRIPT, path="/bin/python3", pid=len(self.boards) + 20)
 
-        self.enterContext(patch.object(life, "process", process))
-        return proc
+    def test_sidebar_survives_complete_and_manual_until_it_exits(self):
+        self.add_sidebar()
+        self.assertEqual(self.invoke("complete", *TICKET), {BID: "closed", SID: "pending"})
+        self.assertEqual(self.invoke("list")[0]["state"], "session_pending")
+        self.assertEqual(self.invoke("manual", "--block", BID)[SID], "pending")
+        self.assertEqual(self.kills, 0)
+        self.view["windows"] = []
+        self.detached.clear()
+        self.assertEqual(self.invoke("manual", "--block", BID)[SID], "closed")
+        self.assertEqual(self.sent, [BID])
+
+    def test_sidebars_and_board_require_every_process_on_recovery(self):
+        self.add_board()
+        self.add_sidebar()
+        self.add_sidebar(SECOND)
+        self.assertEqual(self.invoke("complete", *TICKET)[SID], "pending")
+        self.assertEqual([call.args[0] for call in self.ps.call_args_list],
+                         [["/bin/ps", "-ww", "-p", pid, "-o", "command="] for pid in ("21", "22")])
+        self.after_exit.pop(0)
+        self.detached.pop()
+        self.assertEqual(self.invoke("recover", "--block", BID)[SID], "pending")
+        self.boards[SECOND]["script"] = "/other/scripts/board.py"
+        self.assertEqual(self.invoke("manual", "--block", BID)[SID], "retained")
+        self.assertEqual(self.invoke("list"), [])
+        self.assertEqual(self.kills, 0)
+
+    def test_sidebar_lookalikes_revoke_authority(self):
+        self.add_sidebar()
+        result = self.ps.return_value
+        layer = self.after_exit[0]["layers"][0]
+        self.view["windows"] = self.after_exit
+        row = dict(session=SID, session_label=self.view["label"])
+        for obj, change in [(layer, dict(kind="floating")), (self.detached[0], dict(label="other")),
+                            (self.boards[SIDE], dict(name="shell")), (self.boards[SIDE], dict(script="board.py")),
+                            (self.boards[SIDE], dict(path="/bin/python2")),
+                            (self.boards[SIDE], dict(pid=None)), (vars(result), dict(returncode=1)),
+                            (vars(result), dict(stdout=f"/bin/python3 -B {BOARD_SCRIPT} --watch")),
+                            (vars(result), dict(stdout=result.stdout.rstrip() + " --extra"))]:
+            with self.subTest(change=change), patch.dict(obj, change):
+                self.assertEqual(life.empty_revision(float("inf"), row), "retained")
+        self.detached.append(dict(block_id=SECOND))
+        self.ps.side_effect = TimeoutError
+        self.assertEqual(self.invoke("recover", "--block", BID)[SID], "retained")
+        self.assertEqual(self.kills, 0)
+
+    def test_sidebar_arriving_on_final_recheck_defers_cleanup(self):
+        inspect = life.empty_revision
+
+        def check(deadline, row):
+            revision = inspect(deadline, row)
+            if revision == 1:
+                self.add_sidebar()
+            return revision
+
+        with patch.object(life, "empty_revision", check):
+            self.assertEqual(self.invoke("complete", *TICKET)[SID], "pending")
+        self.assertEqual(self.invoke("list")[0]["state"], "session_pending")
+        self.assertEqual(self.kills, 0)
+
+    def test_duplicate_sidebar_cannot_mask_detached_block(self):
+        self.add_sidebar()
+        self.add_sidebar(SECOND)
+        self.after_exit[1]["layers"][0]["blocks"] = [self.detached[1]]
+        self.assertEqual(self.invoke("complete", *TICKET)[SID], "retained")
+        self.assertEqual(self.kills, 0)
 
     def test_only_board_defers_cleanup_through_recovery(self):
         self.add_board()

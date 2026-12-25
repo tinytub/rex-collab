@@ -10,7 +10,7 @@ if __package__:
     from .test_board_ui import FakeScreen, make_row
 else:
     from test_board_ui import FakeScreen, make_row
-from board_tree import Tree
+from board_tree import Tree, group_status, report_caption
 del sys.path[:2]
 
 
@@ -209,6 +209,35 @@ class TreeTests(unittest.TestCase):
         self.assertIn("Ticket: R1", self.frame(height=10))
         self.tree.key(ord(" "))
         self.assertIn("agent-1", self.frame(height=10))
+
+    def test_group_status_and_report_caption(self):
+        rows = self.rows
+        self.assertEqual(group_status(rows), ("working", 3))
+        rows[0]["state"] = "accepted"
+        rows[1]["state"] = "reported"
+        rows[2]["state"] = "resolved"
+        self.assertEqual(group_status(rows), ("review", 1))
+        rows[0].update(state="submitted")
+        rows[1].update(state="accepted")
+        rows[2].update(state="reported")
+        self.assertEqual(group_status(rows), ("submitted", 1))
+        rows[1].update(state="blocked")
+        rows[2].update(state="accepted")
+        self.assertEqual(group_status(rows), ("blocked", 1))
+        rows[0].update(state="accepted")
+        rows[1].update(state="failed")
+        rows[2].update(state="accepted")
+        self.assertEqual(group_status(rows), ("blocked", 1))
+        rows[1].update(state="acknowledged", live="error")
+        self.assertEqual(group_status(rows), ("blocked", 1))
+        rows[1].update(state="acknowledged", live="ACK")
+        self.assertEqual(group_status(rows), ("working", 1))
+        for row in rows:
+            row["state"] = "accepted"
+        self.assertEqual(group_status(rows), ("done", 3))
+        self.assertEqual(report_caption({"result": "  ok\n\x1b[0m done  "}), "review  ok [0m done")
+        self.assertEqual(report_caption({"result": " \n\x07 "}), "已回报，待验收")
+        self.assertEqual(report_caption({}), "已回报，待验收")
 
     def test_narrow_chinese_and_control_characters_without_colors(self):
         with patch("curses.has_colors", return_value=False):

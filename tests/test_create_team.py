@@ -158,6 +158,38 @@ class RexTeamTests(unittest.TestCase):
         self.assertEqual(write.args[2:5], ("-s", "session:test", "session.new_split"))
         self.assertEqual(write.kwargs["payload"]["anchor_id"], "block:other")
 
+    def test_sidebar_is_never_the_split_target_and_is_not_a_worker(self):
+        initial = snapshot("lead", team.SIDEBAR)
+        final = snapshot("lead", "api", team.SIDEBAR)
+        final["windows"][0]["window_id"] = "window:dev"
+        self.rex.side_effect = [identity, initial, {"block_ids": ["block:api"]}, final, "present"]
+        result = self.invoke("--session", "block:lead", "--sidebar", *member)
+        split = self.rex.call_args_list[2].kwargs["payload"]
+        self.assertEqual((split["anchor_id"], split["direction"]), ("block:lead", "horizontal"))
+        self.assertEqual(result["added"], ["block:api"])
+        self.assertEqual(result["sidebars"], {"window:dev": "present"})
+
+    def test_team_sidebar_targets_each_member_window_once(self):
+        view = snapshot("api", "test")
+        view["windows"][0]["window_id"] = "window:dev"
+        result = dict(session_id="session:test", blocks={"api": "block:api", "test": "block:test"})
+        self.rex.return_value = "opened"
+        self.assertEqual(team.show_sidebars(result, view, result["blocks"].values()), {"window:dev": "opened"})
+        self.rex.assert_called_once_with("do", "-s", "session:test", "-b", "block:api",
+                                         "rex_collab_sidebar_show", "--json")
+
+    def test_only_new_windows_inherit_a_verified_sidebar(self):
+        before = snapshot("lead", team.SIDEBAR)
+        before["windows"][0].update(label="main", window_id="window:main")
+        final = snapshot("api")
+        final["windows"][0]["window_id"] = "window:dev"
+        final["windows"].extend(before["windows"])
+        for verified in (True, False):
+            self.rex.side_effect = [identity, before, {"block_ids": ["block:api"]}, final, "opened"]
+            with patch.object(team, "verified_sidebar", return_value=verified):
+                result = self.invoke("--session", "session:test", *member)
+            self.assertEqual(result.get("sidebars", {}), {"window:dev": "opened"} if verified else {})
+
     def test_combined_preflight_stops_at_an_unnamed_peer_before_mutation(self):
         for name in ("claude", "node"):
             self.rex.side_effect = [

@@ -55,6 +55,33 @@ def phase_label(phase, running, pending, closed):
     return f"{phase} · {running} running"
 
 
+def group_status(group):
+    if group and all(row["state"] in CLOSED for row in group):
+        return "done", len(group)
+    buckets = {"blocked": 0, "working": 0, "submitted": 0, "review": 0}
+    for row in group:
+        state = row["state"]
+        if state in CLOSED:
+            continue
+        if state in ATTENTION or row.get("live") in ("blocked", "error"):
+            buckets["blocked"] += 1
+        elif state == "reported":
+            buckets["review"] += 1
+        elif state == "submitted":
+            buckets["submitted"] += 1
+        else:
+            buckets["working"] += 1
+    for phase in ("blocked", "working", "submitted", "review"):
+        if buckets[phase]:
+            return phase, buckets[phase]
+    return "working", 0
+
+
+def report_caption(row):
+    summary = ui.clean(row.get("result", ""))
+    return "review  " + summary if summary else "已回报，待验收"
+
+
 def live_hint(row):
     if row["state"] in CLOSED + ATTENTION + ("reported",):
         return ""

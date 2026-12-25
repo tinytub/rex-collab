@@ -41,6 +41,18 @@ dofile(root .. "/integrations/board.lua")(root)
 
 Press Ctrl+A then B to toggle. Use Up/Down to select a branch across groups, Left/Right to fold or open it, Space for details (PgUp/PgDn to page), Tab for the current launch directory, H for history, R to refresh and Q to quit. Enter verifies an open ticket's original process and focuses its pane. Switching sessions needs a connected client that permits Remote Control.
 
+Press Ctrl+A then F to focus the sidebar, opening it if needed. Repeat to return to the originating pane in that window. Reloading the config clears the return target.
+
+New Rex-created Codex sessions get a best-effort `[Rex] run or project · task` title on first dispatch. Keep run titles and scopes short and non-sensitive. Reused panes and prior threads are skipped. A missing local index or failed title update does not resend the task.
+
+Press Ctrl+A then T to toggle the current window's right sidebar. It reads the registry every second without probing each agent. Enter jumps and keeps the sidebar open. Esc closes details or returns to the original pane. Q closes the sidebar. The target is 40 columns, with at least 80 left for work. Measured windows under 118 columns are skipped. Unmeasured tabs start at 20%.
+
+The sidebar marks the current work pane with ◉. The highlight is your jump target. Moving, folding or opening details keeps that ticket selected across refreshes. Press R after splitting a pane to refresh the layout. Multi-pane windows check focus every five seconds.
+
+Each group counts its own tickets. Reported tickets await review even if the coordinator still lists the run as working. Missing summaries show a review notice. Older review groups and closed groups collapse to one line unless they contain the selection or current pane. Use Up/Down to enter and expand them.
+
+Run `rex do -s "$sid" rex_collab_sidebar_enable --json` for all existing windows in one session. Repeat to cover manually added windows. Use `rex_collab_sidebar_disable` to close verified sidebars before team cleanup. Each window keeps its own selection. Add `--sidebar` to `create-team.py` for member windows. New team windows inherit an existing verified sidebar in the same session.
+
 In the tree, each run shows the goal, agent branches, recent progress and final summary. Accepted branches fold after two seconds. Manually expanded branches stay open. Finished runs stay visible for five minutes, then remain in history. Older tickets group by project and team. The text and JSON snapshots retain their original ticket filters.
 
 The tree shows only the first line of verification evidence. Press Space for details. If this installation’s board is the last block in a dedicated session, cleanup stays pending. Quit the board with Q, then follow the [recovery steps](references/lifecycle.md) to close the empty session.

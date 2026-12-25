@@ -14,6 +14,7 @@ import time
 life = runpy.run_path(str(Path(__file__).with_name("release-team.py")))
 roster = runpy.run_path(str(Path(__file__).with_name("roster.py")))
 helpers = life["helpers"]
+titles = runpy.run_path(str(Path(__file__).with_name("codex_titles.py")))
 require = life["require"]
 required = roster["required"]
 registry = life["registry"]
@@ -70,6 +71,24 @@ def check_target(row, deadline):
 def ready(row, deadline):
     check_target(row, deadline)
     return life["verify"](deadline, row, row["member"], None, dispatch=True)
+
+
+def name_new_codex(row):
+    """Consume one setup receipt outside the dispatch transaction. Never resend on failure."""
+    if row.get("cli") != "codex" or not row.get("digest"):
+        return None
+    try:
+        with registry():
+            starts, commit = load_records("codex-starts.json")
+            start = starts.get(row["member"])
+            if not start or any(start[k] != row[k] for k in ("team", "session", "role")):
+                return None
+            del starts[row["member"]]
+            commit()
+            runs, _ = load_records("runs.json")
+        return titles["name_thread"](row, runs.get(row.get("run_id"), {}), start["started"])
+    except life["ERRORS"] + (RuntimeError,) as error:
+        return {"status": "skipped", "reason": type(error).__name__}
 
 
 def message(row, context):
@@ -167,7 +186,11 @@ def send(data):
                        input=prompt, text=True, check=True, timeout=10, capture_output=True)
         row["state"] = "submitted"
         save()
-        return dict(task=ticket, state=row["state"], duplicate=False)
+        result = dict(task=ticket, state=row["state"], duplicate=False)
+    naming = name_new_codex(row)
+    if naming:
+        result["naming"] = naming
+    return result
 
 
 def record(ticket, event, step=0, note=None, display=()):
@@ -233,6 +256,10 @@ def resume(ticket, timeout):
         life["pinned_process"](deadline, row, bid)
     except life["ERRORS"]:
         return dict(row, live="inspect")
+    if row.get("delivery") == "startup":
+        naming = name_new_codex(row)
+        if naming:
+            print(json.dumps({"task": ticket, "naming": naming}), file=sys.stderr)
     app = {"claude": "claude-code", "agy": "antigravity"}.get(row["cli"], row["cli"])
     expected = (app, row["cwd"], row["pid"])
     display = {}

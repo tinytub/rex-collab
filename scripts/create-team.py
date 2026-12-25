@@ -17,6 +17,7 @@ from uuid import uuid4
 lifecycle = runpy.run_path(str(Path(__file__).with_name("release-team.py")))
 failover = lifecycle["fail"]
 APP_NAMES = {"omp": "omp", "agy": "antigravity", "claude": "claude-code", "codex": "codex"}
+SIDEBAR = "rex-collab-sidebar"
 
 
 def layout(blocks, direction="horizontal"):
@@ -35,6 +36,8 @@ def member_groups(members):
     for window, role, agent, directory in members:
         for label in (window, role):
             validate_label(label)
+        if role == SIDEBAR:
+            raise ValueError("Reserved task sidebar role")
         if role in roles:
             raise ValueError(f"Duplicate role: {role}")
         roles.add(role)
@@ -61,9 +64,16 @@ def validate_label(label):
         raise ValueError(f"Invalid label: {label!r}")
 
 
+def verified_sidebar(view, bid):
+    return lifecycle["board_process"](time.monotonic() + 3, view["session_id"], bid, sidebar=True)
+
+
 def prepare_review(view, anchor, groups, base, language):
     """Attach fixed startup arguments only to new CLIs beside a lone AGY."""
-    if set(block_ids(view)) != {anchor}:
+    others = block_ids(view)
+    lead = others.pop(anchor, None)
+    if (not lead or len(others) > 1 or
+            any(label != SIDEBAR or not verified_sidebar(view, bid) for bid, (_, label) in others.items())):
         raise ValueError("Review requires a solo session. Inspect existing members before reuse.")
     proc = rex("block", "call", "-s", view["session_id"], "-b", anchor, "process")["foreground"]
     if not proc or proc.get("name") != "agy" or proc.get("cwd") != os.getcwd():
@@ -132,6 +142,21 @@ def blocks_in(view):
 
 def block_ids(view):
     return {block["block_id"]: (window, block["label"]) for window, block in blocks_in(view)}
+
+
+def show_sidebars(result, view, targets):
+    """Attach once per member window. A display error must not lose a created team."""
+    status = {}
+    blocks = block_ids(view)
+    for bid in targets:
+        wid = blocks[bid][0]["window_id"]
+        if wid in status:
+            continue
+        try:
+            status[wid] = rex("do", "-s", result["session_id"], "-b", bid, "rex_collab_sidebar_show", "--json")
+        except (subprocess.CalledProcessError, OSError, ValueError) as error:
+            status[wid] = f"error: {error}"
+    return status
 
 
 def matches_agent(sid, bid, proc, candidates):
@@ -217,7 +242,7 @@ def extend(view, anchor, groups, *, preflight=False, tracking=None):
             continue
 
         panes = [b["block_id"] for layer in window["layers"] if layer["kind"] == "tiled"
-                 for b in layer["blocks"]]
+                 for b in layer["blocks"] if b["label"] != SIDEBAR]
         if not panes or (label == "@here" and anchor not in panes):
             raise ValueError(f"No tiled pane in {label}")
         # Keep the coordinator on the left when adding a second worker.
@@ -324,6 +349,7 @@ def main():
                         help="exclude a Rex CLI from this team and standby selection (repeatable)")
     parser.add_argument("--no-failover", action="store_true", help="skip the user policy for this team")
     parser.add_argument("--keep", action="store_true", help="never enroll these new members for release")
+    parser.add_argument("--sidebar", action="store_true", help="show a task sidebar in each member window")
     args = parser.parse_args()
     if args.read_only and (args.preview or args.review_base is not None):
         parser.error("--read-only requires live --member setup")
@@ -379,6 +405,9 @@ def main():
                 raise ValueError("Cannot verify current Rex pane. Supply a full ID.")
         before = inspect(target)
         sid = before["session_id"]
+        inherit_sidebar = not args.sidebar and any(
+            b["label"] == SIDEBAR and verified_sidebar(before, b["block_id"]) for _, b in blocks_in(before)
+        )
         name = before["label"]
         if args.review_base:
             language = "Chinese" if args.review_language == "zh" else "English"
@@ -453,6 +482,14 @@ def main():
             "blocks": ready_blocks,
         }
     tracking.finish(result, groups)
+    if args.sidebar:
+        result["sidebars"] = show_sidebars(result, view, chosen.values())
+    elif args.session and added and inherit_sidebar:
+        # Extend an enabled team only to new windows. Do not reopen a user-closed sidebar.
+        existing = {w["window_id"] for w in before["windows"]}
+        targets = [bid for bid in added if blocks[bid][0]["window_id"] not in existing]
+        if targets:
+            result["sidebars"] = show_sidebars(result, view, targets)
     return result
 
 
