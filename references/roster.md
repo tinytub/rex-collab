@@ -68,6 +68,14 @@ python3 -B scripts/task.py run review-01 writing
 python3 -B scripts/task.py run review-01 done --summary 'Checked index coverage and documented one exception'
 ```
 
+### 同一 Run 内续派
+
+原票未结清时用原票 `resume`。已验收的工作需要继续时，沿用原团队、角色和窗格，核对基线后给 `task.py send` 的新票加 `"run_id":"review-01","continues":"R1"`。保留原来的 team、session、member 等必填字段，换新 task、scope 和 check。无需重新执行 create-team.py。原团队以最后一张已验收票回收。
+
+- 前票必须是同一开放 Run 的 `accepted` 票，有可核验的 conversation_id 和 generation。每张票只能被续派一次。下一轮从上一张新票继续，不能从同一张票分叉。续派与 `replaces` 互斥。
+- 同一 CLI 的同一会话 UUID 跨窗格、项目、Run 和 Rex 服务检查在途票。旧 Codex 票兼容 thread_id。只有 accepted、resolved 释放占用。未绑定票仍按窗格互斥，延迟绑定遇到占用时先检查原窗格，不自动重发。
+- 独立评审另开上下文。跨 Run 恢复后，按下方借用流程核验新窗格，传 `borrowed: true` 和 `expected_conversation_id`，使用新票，不带 continues。新窗格不继承原团队回收权。没有可核验身份时不能使用 continues。
+
 普通派发可在原票已核实停止并 resolve 后为替代票加 replaces 指向原票。关联不触发重试、接管或重发。旧版无 run_id 时仍可派发。先同步协调端脚本再启用新字段，旧版看板可能将动态字段变化误判为身份变更。
 
 成员用原票号在当前轮次单独一行报告，步骤号严格递增。正常里程碑形如 `[R17 PROGRESS] 1 [step] Checked caller [/]`，实际重试和恢复时改用 `[retrying]` 和 `[recovered]`。成功首行可写 `[R17 DONE] [result] All callers checked [/]`，随后另起行给证据，末行单独重复原标记。每条摘要只取到同行第一个 `[/]` 为止，OMP 必须匹配结束标记才保存摘要。旧格式仍按原协议处理。
@@ -86,8 +94,8 @@ JSON
 ```
 
 - `scope`、`check`、可选的 `baseline` 写最小可交接摘要。写入路径沿用清单，跨仓用绝对路径。额外指令、原文材料、语言和验证命令等放可选 `context`，只发送，不存正文。含特殊字符时用 JSON 序列化，禁止拼接未转义输入。不要放凭据或把标准答案发给评审员。
-- 借用或常驻成员需显式传 `"borrowed":true`、已核对的前台 `pid` 和 `agent`，从该成员工作目录发起。不会取得回收权限。未登记、已有草稿、身份不明或不支持的输入框均停下核实。候补、跳过成员、主控和已派发的启动评审不得再次派发。
-- 同票同目标同内容重复请求返回 `duplicate:true`，同票换人或修改内容会拒绝。未结清的成员和写入范围不能凭换票重派。发送前先写 `uncertain`，成功后改为 `submitted`。未收到成功响应也可能已经投递，禁止盲重试。
+- 借用或常驻成员需显式传 `"borrowed":true`、已核对的前台 `pid` 和 `agent`，从该成员工作目录发起。借用 Codex、Claude Code 或 AGY 时还必须传 `expected_conversation_id`，取自已核实的目标会话 UUID。缺失、无法读取现场身份或 UUID 不符时，派发在登记新票和发送前停止。借用不授予回收权限。已有草稿或不支持的输入框须停下核实。候补、跳过成员、主控和已派发的启动评审不得再次派发。
+- 同票同目标同内容重复请求返回 `duplicate:true`，同票换人或修改内容会拒绝。未结清的成员和写入范围不能凭换票重派。发送前同时写入 `uncertain` 和适用的原生回执标记，成功后改为 `submitted`。标记不随投递结果改变。未收到成功响应也可能已经投递，禁止盲重试。
 - 执行者先单独输出 `[R17 ACK]`（用实际票号），继续任务。显式 ACK 或本票有效进度、最终回执可确认接收。没有观察到 ACK 时不推断未接收。回报只算候选，核实原文、证据、评审基线和清单后才验收。以下为独立操作示例。
 
 ```sh
@@ -100,6 +108,8 @@ printf '%s' "$evidence" | python3 -B "$task_cli" accept "$ticket"
 ```
 
 - `list` 列出发起目录未结任务，加 `--team` 包括该队终态。新主控先核实目标、旧主控状态和实际工作区，再按原票 resume。不带超时时观察一次，带超时时流式等待。观察不发送输入，`live` 表示现场，`state` 表示持久记录。现场无法确认时保留记录，人工核实。历史 ACK 和回报不可当作当前活跃证明。
+- Claude 派发时缺少会话 ID 的自有成员，可通过原票补查。原进程、前台会话、完整派发摘要、终态和占用检查全部通过才写入绑定。借用成员仍需预先核实 UUID。旧版未标记的 Codex 或 Claude `uncertain` 票仅提示核查。
+- `python3 -B "$task_cli" recheck "$ticket"` 仅复核一张有原生标记且没有原生回执的 `failed` 票。无证据时拒绝写入。已有原生 FAILED、已验收、已结清和无原生标记的记录不适用。
 - `checkpoint` 保存最近一条交接备注，可引用已有计划、交付路径、测试结果和下一步。`accept` 需要已回报和非空验收依据。放弃、接管或失败任务只有在核实原执行者停止、修改归属和用户授权后，才用 `printf '%s' "$reason" | python3 -B "$task_cli" resolve "$ticket"` 结清。它不停止进程、不授权重做，也不算成功。
 - 私有 `~/.local/state/rex-collab/tasks.json` 独立于回收记录，保留终态用于防重。只保护同一台机器、同一用户和该入口的原票。不要清空记录、依赖聊天记忆发新票或同时运行两个主控。原生回执、故障转移新票仍按原协议核实。启动评审成功建队后自动登记，启动途中中断先检查实际布局和原票。
 

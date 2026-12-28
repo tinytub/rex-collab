@@ -24,7 +24,7 @@ class SidebarTests(unittest.TestCase):
             make_row(task="B", role="second", run_id="b", created=110, state="reported",
                      reported_at=116, live="done", result="等待确认"),
             make_row(task="C", role="third", run_id="a", created=120, scope="任务树",
-                     state="acknowledged", live="-",
+                     state="acknowledged", live="working",
                      events=[dict(step=1, kind="step", text="previous"),
                              dict(step=2, kind="step", text="最新进展")]),
         ]
@@ -143,6 +143,47 @@ class SidebarTests(unittest.TestCase):
             self.assertIn(text, body)
         self.assertNotIn("✓", body)
 
+    def test_unsampled_ack_is_not_execution_or_completion_evidence(self):
+        self.rows = [dict(self.rows[2], live="-", events=[], note="已核对 DONE，自动回执未通过"),
+                     dict(self.rows[2], task="D", live="-", events=[])]
+        body = self.frame(now=161000)
+        self.assertIn("2/2 待核实", body)
+        self.assertIn("已核对 DONE", body)
+        self.assertIn("已接收", body)
+        for text in ("运行中", "已结清", "2681m"):
+            self.assertNotIn(text, body)
+
+    def test_old_working_run_with_only_waiting_or_reported_tickets_is_not_running(self):
+        self.runs = {"old": dict(title="旧运行", phase="working", started_at=90)}
+        self.rows = [
+            make_row(task="O1", role="one", run_id="old", created=100, state="acknowledged",
+                     live="done", events=[dict(step=1, kind="step", text="旧进展")]),
+            make_row(task="O2", role="two", run_id="old", created=101, state="acknowledged",
+                     live="offline"),
+        ]
+        body = self.frame()
+        for text in ("旧运行", "待核实", "checking receipt", "offline", "旧进展"):
+            self.assertIn(text, body)
+        for text in ("运行中", "已结清"):
+            self.assertNotIn(text, body)
+        self.rows[1].update(state="reported", reported_at=112, result="等待确认")
+        body = self.frame()
+        self.assertIn("待验收", body)
+        self.assertNotIn("运行中", body)
+        self.assertNotIn("已结清", body)
+        for row in self.rows:
+            row.update(state="submitted", live="done", result="")
+        body = self.frame()
+        self.assertIn("已派发", body)
+        self.assertIn("旧进展", body)
+        self.assertNotIn("运行中", body)
+        self.assertNotIn("已结清", body)
+        self.rows[0].update(state="acknowledged", live="working")
+        body = self.frame()
+        self.assertIn("运行中", body)
+        self.assertNotIn("待核实", body)
+        self.assertIn("旧进展", body)
+
     def test_planning_and_submission_do_not_imply_running(self):
         self.runs["c"] = dict(title="调研", phase="planning", project="/other")
         self.assertIn("调研 · planning", self.frame())
@@ -181,7 +222,7 @@ class SidebarTests(unittest.TestCase):
         self.rows[0].update(state="reported", reported_at=116, result="旧结果", target="closed",
                             group_total=3, live="-")
         self.rows[2].update(state="submitted", target="closed", group_total=3, live="-")
-        self.rows[1].update(state="acknowledged", live="-")
+        self.rows[1].update(state="acknowledged", live="working")
         body = self.frame(history=True)
         for text in ("▸ 侧栏", "1/3 已中断", "运行中"):
             self.assertIn(text, body)

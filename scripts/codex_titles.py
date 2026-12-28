@@ -124,7 +124,7 @@ def set_name(thread, name):
                 server.terminate()
 
 
-def name_thread(row, run, started):
+def find_thread(row, started, *, wait):
     if not started <= row["created"] <= started + 86400:
         return {"status": "expired"}
     # Rex resume records can lag dispatch by a minute. Match the exact submitted
@@ -137,18 +137,30 @@ def name_thread(row, run, started):
                                   "FROM threads WHERE created_at BETWEEN ? AND ? AND cwd = ?",
                                   (started, row["created"] + 2, row["cwd"]))
                 candidates = [item for item in rows if matches(dict(item), row)]
-                if candidates or attempt == 12:
+                if candidates or not wait or attempt == 12:
                     break
                 time.sleep(0.25)
         finally:
             db.close()
     except sqlite3.Error:
         return {"status": "index_unavailable"}
+    if not candidates:
+        return {"status": "pending"}
     if len(candidates) != 1 or candidates[0]["archived"]:
         return {"status": "unverified"}
     item = candidates[0]
-    tid = str(UUID(item["id"]))
+    return {"status": "matched", "thread": str(UUID(item["id"])), "name": item["name"]}
+
+
+def name_thread(row, run, match):
+    tid = match["thread"]
     name = title_for(row, run)
-    if item["name"] != name:
+    if match["name"] and match["name"] != name:
+        return {"status": "preserved", "thread": tid}
+    if match["name"] == name:
+        return {"status": "named", "thread": tid, "name": name}
+    try:
         set_name(tid, name)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        return {"status": "rename_failed", "thread": tid, "name": name, "reason": type(error).__name__}
     return {"status": "named", "thread": tid, "name": name}

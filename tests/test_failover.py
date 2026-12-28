@@ -70,7 +70,7 @@ class FailoverTests(unittest.TestCase):
         src = ("antigravity", 1, "agy", "/bin/agy")
         dest = ("codex", 2, "codex", "/bin/codex")
         error = (src, dict(state="error", msg="Quota exceeded"))
-        statuses = [(src, dict(state="idle")), error, error, error, (dest, dict(state="done"))]
+        statuses = [(src, dict(state="idle")), error, error, error, (dest, dict(state="idle")), (dest, dict(state="done"))]
         standby = (dest, "time", b"fingerprint")
         screens = [["> [job1] private pane text"]] * 2
         if refresh:
@@ -91,8 +91,8 @@ class FailoverTests(unittest.TestCase):
 
     def test_single_dispatch_uses_brief_only_and_never_replays(self):
         self.assertEqual(self.simulate(), 0)
-        self.send.assert_called_once()
-        args, kwargs = self.send.call_args
+        self.assertEqual(self.send.call_count, 2)
+        args, kwargs = self.send.call_args_list[0]
         self.assertEqual(args[0][-4:], ["-s", self.args.session, "-b", self.args.standby])
         self.assertIn("approved scope", kwargs["input"])
         self.assertNotIn("private pane text", kwargs["input"])
@@ -190,8 +190,8 @@ class FailoverTests(unittest.TestCase):
         self.args.role = "worker"
         self.args.before_dispatch = True
         self.assertEqual(self.simulate(refresh=True), 0)
-        self.send.assert_called_once()
-        self.assertIn("replacement worker", self.send.call_args.kwargs["input"])
+        self.assertEqual(self.send.call_count, 2)
+        self.assertIn("replacement worker", self.send.call_args_list[0].kwargs["input"])
         self.assertEqual(self.emitted.call_args.args, ("reported",))
         for field in ("session", "role", "source", "standby", "task"):
             self.assertEqual(self.emitted.call_args.kwargs[field], getattr(self.args, field))

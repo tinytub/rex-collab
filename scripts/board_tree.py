@@ -49,6 +49,10 @@ def phase_label(phase, running, pending, closed):
             phase = "review"
         else:
             phase = "done" if closed else "paused"
+    if closed:
+        return "✓ done"
+    if phase in ("working", "writing") and not running:
+        phase = "review" if pending else "paused"
     if phase == "done":
         return "✓ done"
     if not running:
@@ -59,7 +63,7 @@ def phase_label(phase, running, pending, closed):
 def group_status(group):
     if group and all(row["state"] in CLOSED for row in group):
         return "done", len(group)
-    buckets = {"blocked": 0, "working": 0, "submitted": 0, "review": 0}
+    buckets = {"blocked": 0, "working": 0, "submitted": 0, "review": 0, "paused": 0}
     for row in group:
         state = row["state"]
         if state in CLOSED:
@@ -70,9 +74,11 @@ def group_status(group):
             buckets["review"] += 1
         elif state == "submitted":
             buckets["submitted"] += 1
+        elif live_hint(row):
+            buckets["paused"] += 1
         else:
             buckets["working"] += 1
-    for phase in ("blocked", "working", "submitted", "review"):
+    for phase in ("blocked", "working", "submitted", "review", "paused"):
         if buckets[phase]:
             return phase, buckets[phase]
     return "working", 0
@@ -123,9 +129,17 @@ def group_state(group):
 def live_hint(row):
     if target_label(row) or row["state"] in CLOSED + ATTENTION + ("reported",):
         return ""
+    if row["state"] == "acknowledged" and row.get("live") == "-":
+        return "已接收 · 进度待核实"
     return {"blocked": "waiting for input", "error": "error", "offline": "offline",
             "inspect": "inspect", "done": "checking receipt", "idle": "idle",
             "unknown": "checking status"}.get(row.get("live"), "")
+
+
+def is_running(row):
+    if row["state"] in CLOSED + ATTENTION + ("reported",) or live_hint(row):
+        return False
+    return row["state"] != "submitted" or row.get("live") == "working"
 
 
 def steps(row, red):
@@ -337,7 +351,7 @@ class Tree:
         accepted = sum(r["state"] == "accepted" for r in group)
         live = [r for r in group if not target_label(r)]
         pending = sum(r["state"] == "reported" for r in live)
-        running = sum(r["state"] not in CLOSED + ATTENTION + ("reported",) and not live_hint(r) for r in live)
+        running = sum(is_running(r) for r in live)
         closed = all(r["state"] in CLOSED for r in live)
         total = group_total(group)
         summary = target_group(group)
@@ -406,4 +420,9 @@ class Tree:
             legend = f" ↑↓  {keys}  Space Details  Enter Focus  Tab  H  R  Q"
         if ui.width(legend) > width:
             legend = " ↑↓ PgUp/PgDn Space H Q" if self.details else " ↑↓ ←→ Space Enter Tab H R Q"
+        selected = next((r for r in rows if r["task"] == self.selected), None)
+        if ui.can_settle(selected):
+            legend = " M 核验结清  ↑↓ Space Enter Tab H R Q"
+        elif history and selected:
+            legend = f" {ui.restore_hint(selected)}   ↑↓  Space  Enter  H  R  Q"
         ui.put(screen, footer + 1, x, ui.clip(legend, width), DIM)

@@ -2,29 +2,17 @@
 
 import argparse
 import json
+from pathlib import Path
 import re
+import runpy
 import secrets
 import subprocess
 import sys
 import time
-from uuid import UUID
 
-
-def full_id(value, kind):
-    prefix = kind + ":"
-    if not value.startswith(prefix) or str(UUID(value[len(prefix):])) != value[len(prefix):]:
-        raise ValueError(f"Expected a full {kind} ID")
-    return value
-
-
-def read_rex(deadline, *args):
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        raise TimeoutError
-    return subprocess.run(
-        ["rex", "--autostart=false", *args], check=True, timeout=remaining,
-        text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-    ).stdout
+common = runpy.run_path(str(Path(__file__).with_name("board_common.py")))
+full_id = common["full_id"]
+read_rex = common["read_rex"]
 
 
 SGR = re.compile(r"\x1b\[[0-9;:]*m")
@@ -58,7 +46,7 @@ def omp_lines(screen):
 
 
 def observe(session, block, task, deadline, expected=None, *, follow=False, on_repeat=None, on_ack=None,
-            on_display=None):
+            on_display=None, on_terminal=None):
     target = ("-s", session, "-b", block)
     records = json.loads(read_rex(deadline, "block", "call", *target, "program_status"))
     records = records.get("records") or []
@@ -95,7 +83,7 @@ def observe(session, block, task, deadline, expected=None, *, follow=False, on_r
     if "blocked" in states:
         return "waiting_input" if follow else "blocked"
     if "error" in states:
-        return "failed" if follow else "inspect"
+        return "failed" if follow and not on_terminal else "inspect"
     if not states <= {"working", "idle", "done"}:
         return "inspect"
     if task and on_ack and states <= {"working", "done"} and any(not r.get("id") for r in current):
@@ -113,6 +101,8 @@ def observe(session, block, task, deadline, expected=None, *, follow=False, on_r
         return "running"
     if task is None:
         return "check_input"
+    if on_terminal and states <= {"idle", "done"}:
+        return on_terminal()
     if states != {"done"} or not any(not r.get("id") for r in current):
         return "pending"
     if app == "omp":
@@ -275,7 +265,12 @@ def receipt(tail, task, app, *, follow=False, on_result=None):
     assistant = ack_block = False
     marker = re.compile(r"\[" + re.escape(task) + r" (DONE|BLOCKED|FAILED)\](?:\s+(.+))?")
     start = turn_start(tail)
-    for line in lines(tail, start):
+    visible = list(lines(tail, start))
+    if app == "codex" and visible and re.fullmatch(
+            r"⚠\s+weekly limit: \d{1,3}% left · (?:resets at \d{1,2}:\d{2}(?: [AP]M)? on \d{1,2} [A-Za-z]{3} · )?/status",
+            visible[-1]):
+        visible.pop()
+    for index, line in enumerate(visible):
         bullet = re.match(r"^[⏺•●]\s+", line)
         if app == "antigravity" and line.startswith("▸ "):
             line = line[2:].strip()
@@ -286,7 +281,12 @@ def receipt(tail, task, app, *, follow=False, on_result=None):
             # Evidence may appear between ACK and DONE in one assistant response.
             ack_block = line == f"[{task} ACK]"
         header = bool(bullet) or ack_block or (app == "antigravity" and assistant)
-        body.append((marker.fullmatch(line), header))
+        match = marker.fullmatch(line)
+        # Codex may put the tagged result after a prose bullet, immediately before the footer.
+        if (app == "codex" and assistant and result_text(match) and line.endswith("[/]")
+                and index == len(visible) - 2 and visible[-1] == f"[{task} DONE]"):
+            header = True
+        body.append((match, header))
     for i in reversed(range(len(body))):
         match, header = body[i]
         if not match:
@@ -313,7 +313,7 @@ def receipt(tail, task, app, *, follow=False, on_result=None):
     return "pending"
 
 
-def wait(session, targets, timeout, *, expected=None, emit=None, stall=180, on_ack=None, on_display=None):
+def wait(session, targets, timeout, *, expected=None, emit=None, stall=180, on_ack=None, on_display=None, on_terminal=None):
     start = time.monotonic()
     deadline = start + timeout
     results = {block: {"state": "pending"} for block in targets}
@@ -334,7 +334,7 @@ def wait(session, targets, timeout, *, expected=None, emit=None, stall=180, on_a
                 state = observe(session, block, task, deadline, expected[block] if expected else None,
                                 follow=follow, on_repeat=hints.append if emit is not None else None,
                                 on_ack=(lambda: on_ack(block, task)) if on_ack else None,
-                                on_display=on_display)
+                                on_display=on_display, on_terminal=on_terminal)
             except (TimeoutError, subprocess.TimeoutExpired):
                 return "timeout", results
             except (subprocess.CalledProcessError, OSError, ValueError, TypeError, KeyError):

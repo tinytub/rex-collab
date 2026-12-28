@@ -173,11 +173,37 @@ def detail_lines(row, f, details, history, limit):
         f"Team: {f['TEAM']} | Role: {f['ROLE']}",
         f"Agent: {field(row, 'cli')} | Member: {field(row, 'member')}",
     ]
+    if row.get("conversation_id"):
+        raw.insert(1, f"{field(row, 'cli')} · 第 {field(row, 'generation')} 代 · {field(row, 'conversation_id')}")
+    elif row.get("thread_id"):
+        raw.insert(1, f"Rex Collab · Codex · {field(row, 'thread_id')}")
     if history:
+        if row.get("target") == "closed" and row.get("state") in ("accepted", "resolved"):
+            raw.insert(1, restore_hint(row))
         raw += [created, f"Evidence: {field(row, 'evidence')}"]
     raw += [f"{label}: {field(row, key)}" for key, label in (("baseline", "Baseline"), ("note", "Note"))
             if field(row, key, "")]
     return [part for line in raw for part in wrap(line, limit)]
+
+
+def can_settle(row):
+    return bool(row and row.get("target") == "present" and row.get("state") not in ("accepted", "resolved")
+                and row.get("cli") in ("codex", "claude") and row.get("conversation_id") and row.get("generation"))
+
+
+def can_restore(row):
+    return (row.get("target") == "closed" and row.get("state") in ("accepted", "resolved")
+            and bool(row.get("conversation_id") or row.get("thread_id")))
+
+
+def restore_hint(row):
+    if row.get("state") not in ("accepted", "resolved"):
+        return "任务尚未结清"
+    if row.get("target") != "closed":
+        return "原窗格在线" if row.get("target") == "present" else "窗格状态未知"
+    if not (row.get("conversation_id") or row.get("thread_id")):
+        return "缺少会话标识"
+    return "O 核验并恢复"
 
 
 def put(screen, y, x, text, attr=0):

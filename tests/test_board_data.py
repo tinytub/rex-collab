@@ -89,6 +89,20 @@ class BoardDataTests(unittest.TestCase):
             with patch.dict(self.status, **change):
                 self.assertEqual(board.sample([self.row]), {"R1": "inspect"})
 
+    def test_same_pid_changed_thread_cannot_focus(self):
+        row = dict(self.row, cli="codex", thread_id=self.sid.split(":")[1])
+        self.save({"R1": row})
+        record = dict(chosen=True, program="codex", owner={"pid": row["pid"]},
+                      command=["codex", "resume", self.bid.split(":")[1]])
+        self.responses["block", "call", "-s", self.sid, "-b", self.bid,
+                       "program_resume_records"] = dict(records=[record])
+        with self.assertRaises(ValueError):
+            board.verify_target(row)
+        record["command"][-1] = row["thread_id"]
+        self.assertEqual(board.verify_target(row), self.wid)
+        with self.assertRaises(ValueError):
+            board.verify_target(self.row)
+
     def test_identity_checked_for_sampling_and_jump(self):
         self.save({"R1": dict(self.row, state="acknowledged", step=1)})
         self.assertEqual(board.verify_target(dict(self.row, live="working")), self.wid)
@@ -109,7 +123,7 @@ class BoardDataTests(unittest.TestCase):
                 board.verify_target(row)
 
     def test_verify_rechecks_registry_after_rex(self):
-        for change in (dict(state="accepted"), dict(created=2), dict(team="other")):
+        for change in (dict(state="accepted"), dict(created=2), dict(team="other"), dict(continues="R0")):
             self.save({"R1": dict(self.row, **change)})
             with self.assertRaises(ValueError):
                 board.verify_target(self.row)

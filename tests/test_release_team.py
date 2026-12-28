@@ -1,10 +1,12 @@
 from contextlib import redirect_stdout
 import fcntl
+import hashlib
 from importlib.util import module_from_spec, spec_from_file_location
 from io import StringIO
 import json
 import os
 from pathlib import Path
+import sqlite3
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -73,7 +75,11 @@ class RexFixture(unittest.TestCase):
             return json.dumps(dict(foreground=self.proc))
         if args[-1] == "program_status":
             return json.dumps(dict(records=self.records))
-        self.assertEqual(args, ("send", "--submit", "-s", SID, "-b", BID, "/exit"))
+        if args[-1] == "program_resume_records":
+            return json.dumps({"records": []})
+        if args == ("send", "-s", SID, "-b", BID, "/exit"):
+            return ""
+        self.assertEqual(args, ("send-key", "-s", SID, "-b", BID, "enter"))
         self.sent.append(BID)
         if self.crash:
             raise TimeoutError
@@ -87,7 +93,7 @@ class RexFixture(unittest.TestCase):
         result = dict(session_id=SID, blocks={"api": BID, "other": OLD} if not watch else {},
                       added=[BID], reused={"other": OLD}, failover=watch or {},
                       ready={"blocks": {BID: {"task": "R1"}}})
-        groups = {"dev": [{"block": dict(label="api", options=dict(command=["/bin/claude"], cwd=os.getcwd()))}]}
+        groups = {"dev": [{"block": dict(label="api", options=dict(command=[self.proc["path"]], cwd=os.getcwd()))}]}
         self.setup.finish(result, groups)
         return result["lifecycle"]
 
@@ -99,6 +105,243 @@ class RexFixture(unittest.TestCase):
         with redirect_stdout(out), patch("sys.argv", cmd):
             self.assertEqual(life.main(), code)
         return json.loads(out.getvalue())
+
+
+class ArchiveTests(RexFixture):
+    cid = "11111111-1111-4111-8111-111111111111"
+
+    def setUp(self):
+        super().setUp()
+        self.enterContext(patch.dict(os.environ, CODEX_HOME=str(Path.home())))
+        self.enterContext(patch.object(life.time, "sleep"))
+        self.enterContext(patch.dict(life.identity["verify"].__globals__, ROOT=life.ROOT, read=self.rex))
+        self.enterContext(patch.dict(life.codex_lock, writer_owner=lambda cid: "free"))
+        self.cli = self.enterContext(patch.object(life.subprocess, "run", side_effect=self.archive))
+        self.proc.update(path="/bin/codex", name="codex")
+        self.status.update(app="codex", owner=dict(pid=11, name="codex"))
+        self.screen = SCREEN.replace("❯", "›")
+        self.config.write_text('[lifecycle]\ncleanup = "on-stage"\narchive_codex_threads = true\n')
+        self.db = sqlite3.connect(Path.home() / "state_5.sqlite", isolation_level=None)
+        self.addCleanup(self.db.close)
+        self.db.execute("CREATE TABLE threads(id, originator, cwd, first_user_message, name, created_at, archived, is_pinned, attached_thread_parent_id)")
+        self.db.execute("CREATE TABLE thread_spawn_edges(parent_thread_id, child_thread_id, status)")
+
+    def rex(self, deadline, *args):
+        if args[-1] == "program_resume_records":
+            return json.dumps({"records": [dict(chosen=True, owner=self.status["owner"], program="codex",
+                                                command=["codex", "resume", self.cid])]})
+        return super().rex(deadline, *args)
+
+    def worker(self):
+        self.create()
+        row = life.load_records("members.json")[0][BID]
+        message = "[R1] work"
+        self.db.execute("INSERT INTO threads VALUES (?, 'codex-tui', ?, ?, NULL, ?, 0, 0, NULL)",
+                        (self.cid, os.getcwd(), message, self.setup.started))
+        ticket = dict({k: row[k] for k in ("team", "session", "role", "project", "cli", "endpoint", "cwd",
+                                            "pid", "name", "path", "created", "task")},
+                      member=BID, state="accepted", thread_id=self.cid, codex_started_at=self.setup.started,
+                      digest=hashlib.sha256(message.encode()).hexdigest())
+        life.identity["bind"](ticket, self.cid, life.ROOT)
+        tasks, save = life.load_records("tasks.json")
+        tasks["R1"] = ticket
+        save()
+        return ticket
+
+    def archive(self, cmd, **kwargs):
+        self.assertEqual(cmd, ["codex", "archive", self.cid])
+        self.assertEqual(self.sent, [BID])
+        self.assertEqual(self.audit_events()[-1]["result"], "pending")
+        with (life.ROOT / "lock").open() as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        key = life.codex_lock["operation_key"](self.cid)
+        with (life.ROOT / f"operation-{key}.lock").open() as lock, self.assertRaises(BlockingIOError):
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        self.db.execute("UPDATE threads SET archived=1")
+        return life.subprocess.CompletedProcess(cmd, 0)
+
+    def test_continuation_archives_once_after_exit(self):
+        self.worker()
+        tasks, save = life.load_records("tasks.json")
+        tasks["R2"] = dict(tasks["R1"], task="R2", continues="R1", digest="different")
+        del tasks["R2"]["codex_started_at"]
+        save()
+        with life.registry() as (members, save):
+            members[BID]["task"] = "R2"
+            save()
+        self.screen = self.screen.replace("R1", "R2")
+        self.assertEqual(self.invoke("stage", "--task", BID, "R2"), {BID: "closed"})
+        self.assertEqual(self.invoke("stage", "--task", BID, "R2"), {BID: "untracked"})
+        self.cli.assert_called_once()
+        events = self.audit_events()
+        self.assertEqual([e["result"] for e in events], ["exiting", "closed", "pending", "archived"])
+        self.assertEqual(events[-1]["conversation_id"], self.cid)
+        self.assertNotIn("work", json.dumps(events))
+
+    def skipped(self, reason):
+        self.assertEqual(self.invoke("complete", *TICKET), {BID: "closed"})
+        self.cli.assert_not_called()
+        self.assertEqual(self.audit_events()[-1]["reason"], reason)
+
+    def test_revoked_permission(self):
+        self.worker()
+        self.mode()
+        self.skipped("not_authorized")
+
+    def test_no_retroactive_grant(self):
+        config = self.config.read_text()
+        self.mode()
+        self.worker()
+        self.config.write_text(config)
+        self.skipped("not_authorized")
+
+    def test_writer(self):
+        self.worker()
+        life.codex_lock["writer_owner"] = lambda cid: "desktop"
+        self.skipped("writer_desktop")
+
+    def on_daemon_wait(self, callback):
+        self.worker()
+        life.codex_lock["writer_owner"] = lambda cid: "daemon"
+
+        def sleep(delay):
+            if delay != life.DAEMON_POLL:
+                return
+            for path in (life.ROOT / "lock", next(life.ROOT.glob("operation-*.lock"))):
+                with path.open() as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            life.codex_lock["writer_owner"] = lambda cid: "free"
+            callback()
+
+        life.time.sleep.side_effect = sleep
+
+    def test_wait_rechecks_without_holding_locks(self):
+        self.on_daemon_wait(lambda: None)
+        self.assertEqual(self.invoke("complete", *TICKET), {BID: "closed"})
+        self.assertEqual([e["result"] for e in self.audit_events()],
+                         ["exiting", "closed", "waiting", "pending", "archived"])
+        self.cli.assert_called_once()
+
+    def test_wait_rechecks_revocation(self):
+        self.on_daemon_wait(self.mode)
+        self.skipped("not_authorized")
+
+    def test_wait_rechecks_restore(self):
+        key = life.codex_lock["operation_key"](self.cid)
+        self.on_daemon_wait(lambda: (life.ROOT / f"restored-{key}.json").write_text("{}"))
+        self.skipped("restored")
+
+    def test_daemon_timeout_does_not_replay_exit(self):
+        self.worker()
+        life.codex_lock["writer_owner"] = lambda cid: "daemon"
+        with patch.object(life, "DAEMON_WAIT", 0):
+            self.skipped("writer_daemon_timeout")
+        self.assertEqual(self.sent, [BID])
+
+    def test_archived_child(self):
+        self.worker()
+        self.db.execute("INSERT INTO thread_spawn_edges VALUES (?, 'child', 'closed')", (self.cid,))
+        self.skipped("has_children")
+
+    def test_missing_edges(self):
+        self.worker()
+        self.db.execute("DROP TABLE thread_spawn_edges")
+        self.skipped("index_unavailable")
+
+    def test_changed_first_message(self):
+        self.worker()
+        self.db.execute("UPDATE threads SET first_user_message='[R1] other'")
+        self.skipped("unverified_origin")
+
+    def test_pending_elsewhere(self):
+        self.worker()
+        key = life.codex_lock["restore_key"]("unix:///other", "codex", self.cid)
+        path = life.ROOT / f"restore-pending-{key}.json"
+        path.write_text(json.dumps(dict(endpoint="unix:///other", cli="codex", conversation_id=self.cid)))
+        self.skipped("operation_lock_or_pending")
+        self.assertTrue(path.exists())
+
+    def test_attached_child(self):
+        self.worker()
+        self.db.execute("INSERT INTO threads(id, attached_thread_parent_id) VALUES ('child', ?)", (self.cid,))
+        self.skipped("has_children")
+
+    def test_pinned(self):
+        self.worker()
+        self.db.execute("UPDATE threads SET is_pinned=1")
+        self.skipped("pinned")
+
+    def test_already_archived(self):
+        self.worker()
+        self.db.execute("UPDATE threads SET archived=1")
+        self.skipped("already_archived")
+
+    def test_restored(self):
+        self.worker()
+        key = life.codex_lock["operation_key"](self.cid)
+        (life.ROOT / f"restored-{key}.json").write_text("{}")
+        self.skipped("restored")
+
+    def test_new_task_on_another_service_after_exit(self):
+        self.worker()
+        lock = life.codex_lock["operation_lock"]
+
+        def concurrent_task(root, cid):
+            with life.registry():
+                tasks, save = life.load_records("tasks.json")
+                tasks["R3"] = dict(tasks["R1"], member=OLD, endpoint="unix:///other", task="R3", state="submitted")
+                save()
+            return lock(root, cid)
+
+        life.codex_lock["operation_lock"] = concurrent_task
+        self.skipped("ownership_changed")
+
+    def test_keep_and_absent_do_not_archive(self):
+        self.worker()
+        self.blocks.pop()
+        self.assertEqual(self.invoke("complete", *TICKET), {BID: "absent"})
+        self.create()
+        self.assertEqual(self.invoke("keep", "--block", BID), {BID: "retained"})
+        self.assertEqual([event["result"] for event in self.audit_events()], ["absent", "retained"])
+        self.cli.assert_not_called()
+
+    def test_no_launch_receipt(self):
+        self.worker()
+        tasks, save = life.load_records("tasks.json")
+        del tasks["R1"]["codex_started_at"]
+        save()
+        self.skipped("ownership_changed")
+
+    def test_unknown_writer(self):
+        self.worker()
+        life.codex_lock["writer_owner"] = lambda cid: "unknown"
+        self.skipped("writer_unknown")
+
+    def test_cli_failure_and_missing_confirmation(self):
+        self.worker()
+        self.cli.side_effect = [life.subprocess.CompletedProcess([], code) for code in (0, 1)]
+        self.assertEqual(life.archive_command(self.cid), ("uncertain", "unconfirmed"))
+        self.assertEqual(self.invoke("complete", *TICKET), {BID: "closed"})
+        self.assertEqual(self.audit_events()[-1]["result"], "failed")
+
+    def test_timeout_after_mutation(self):
+        self.worker()
+
+        def timeout(cmd, **kwargs):
+            self.archive(cmd)
+            raise life.subprocess.TimeoutExpired(cmd, 10)
+
+        self.cli.side_effect = timeout
+        self.assertEqual(self.invoke("manual", *TICKET), {BID: "closed"})
+        self.assertEqual(self.audit_events()[-1]["result"], "uncertain")
+        self.cli.assert_called_once()
+
+    def test_intent_write_failure(self):
+        self.worker()
+        with patch.object(os, "fsync", side_effect=OSError), patch("sys.stderr", new_callable=StringIO) as err:
+            self.assertEqual(self.invoke("complete", *TICKET), {BID: "closed"})
+            self.assertIn("audit unavailable", err.getvalue())
+        self.cli.assert_not_called()
 
 
 class SessionTests(RexFixture):
@@ -137,7 +380,7 @@ class SessionTests(RexFixture):
             self.assertEqual(args[:-2], ("block", "call", "-s", SID, "-b"))
             return json.dumps(dict(foreground=self.boards[args[-2]]))
         value = super().rex(deadline, *args)
-        if args[0] == "send":
+        if args[0] == "send-key":
             self.view["windows"] = self.after_exit
         return value
 
@@ -325,6 +568,361 @@ class SessionTests(RexFixture):
         self.assertEqual(self.kills, 0)
 
 
+class NativeReportTests(unittest.TestCase):
+    def test_read_native_uses_terminal_report_contract(self):
+        ticket = dict(task="R1")
+        reader = unittest.mock.Mock(return_value=("T", "DONE", "reply"))
+        with patch.dict(life.terminal, read_report=reader):
+            self.assertEqual(life.read_native(ticket), ("T", "DONE", "reply"))
+        reader.assert_called_once_with(ticket)
+
+
+class NativeIdleTests(RexFixture):
+    reply = "[R1 DONE] [result] checked [/]\nproof\n[R1 DONE]"
+
+    def setUp(self):
+        super().setUp()
+        self.verify_thread = unittest.mock.Mock()
+        self.enterContext(patch.dict(life.identity, verify=self.verify_thread))
+        self.native = self.enterContext(patch.object(life, "read_native", return_value=("T", "DONE", self.reply)))
+        self.stamp = (Path("/tmp/native.jsonl"), 1, 2, 3, 4, 5)
+        self.enterContext(patch.dict(life.terminal, source_stamp=lambda row: self.stamp,
+                                     file_stamp=lambda path: self.stamp))
+
+    def save_ticket(self, ticket):
+        (life.ROOT / "tasks.json").write_text(json.dumps({"R1": ticket}))
+
+    def prepare(self, cli="claude", *, mode=None, state="idle", **changes):
+        if cli == "codex":
+            self.proc.update(path="/bin/codex", name="codex")
+            self.status.update(app="codex", owner=dict(pid=11, name="codex"))
+        self.status["state"] = state
+        self.screen = "Welcome\n───\n" + ("›" if cli == "codex" else "❯") + "\n───"
+        if mode:
+            self.mode(mode)
+        self.create()
+        row = life.load_records("members.json")[0][BID]
+        ticket = dict({k: row[k] for k in ("team", "session", "role", "project", "cli", "endpoint",
+                                            "cwd", "pid", "name", "path", "created", "task")},
+                      member=BID, state="accepted", cli=cli, task="R1", digest="d" * 64,
+                      conversation_id="11111111-1111-4111-8111-111111111111", generation=2,
+                      auto_receipt=True,
+                      native_receipt=dict(turn="T", verdict="DONE",
+                                          sha256=hashlib.sha256(self.reply.encode()).hexdigest()))
+        ticket.update(changes)
+        self.ticket = ticket
+        self.save_ticket(ticket)
+        return ticket
+
+    def test_manual_releases_idle_claude_with_native_receipt(self):
+        ticket = self.prepare("claude")
+        self.assertEqual(self.invoke("manual", "--block", BID), {BID: "closed"})
+        self.assertEqual(self.sent, [BID])
+        self.assertEqual([call.args[0] for call in self.native.call_args_list], [ticket, ticket])
+        self.assertEqual([call.args[0] for call in self.verify_thread.call_args_list], [ticket, ticket])
+        self.assertEqual([event["result"] for event in self.audit_events()], ["exiting", "closed"])
+
+    def test_complete_releases_idle_codex_with_native_receipt(self):
+        self.prepare("codex", mode="on-completion")
+        self.assertEqual(self.invoke("complete", *TICKET), {BID: "closed"})
+        self.assertEqual(self.sent, [BID])
+        self.assertEqual(self.native.call_count, 2)
+
+    def test_second_verification_rereads_native_evidence(self):
+        self.prepare("claude")
+        for changed in (("T2", "DONE", self.reply), ("T", "BLOCKED", self.reply),
+                        ("T", "DONE", self.reply + "!")):
+            with self.subTest(changed=changed):
+                self.native.reset_mock()
+                self.native.side_effect = [("T", "DONE", self.reply), changed]
+                self.assertEqual(self.invoke("manual", "--block", BID, code=1),
+                                 {BID: "Missing current native receipt"})
+                self.assertEqual(self.native.call_count, 2)
+        self.assertFalse(self.sent)
+        self.assertFalse((life.ROOT / "releases.jsonl").exists())
+
+    def test_idle_requires_authorized_accepted_native_ticket(self):
+        base = self.prepare("claude")
+        cases = [
+            {k: v for k, v in base.items() if k != "auto_receipt"},
+            dict(base, auto_receipt=False),
+            {k: v for k, v in base.items() if k != "native_receipt"},
+            dict(base, native_receipt="receipt"),
+            {k: v for k, v in base.items() if k != "conversation_id"},
+            {k: v for k, v in base.items() if k != "generation"},
+            dict(base, cli="agy"),
+            dict(base, state="reported"),
+            dict(base, codex_binding_conflict=True),
+            dict(base, contested_thread_id="other"),
+            dict(base, digest=""),
+        ]
+        for ticket in cases:
+            with self.subTest(ticket=ticket):
+                self.save_ticket(ticket)
+                result = self.invoke("manual", "--block", BID, code=1)
+                self.assertNotEqual(result.get(BID), "closed")
+        self.assertFalse(self.sent)
+        self.assertFalse((life.ROOT / "releases.jsonl").exists())
+
+    def test_non_codex_claude_idle_is_refused(self):
+        base = self.prepare("claude")
+        with life.registry() as (members, save):
+            members[BID]["cli"] = "omp"
+            save()
+        self.save_ticket(dict(base, cli="omp"))
+        self.assertEqual(self.invoke("manual", "--block", BID, code=1), {BID: "Missing accepted native receipt"})
+        self.assertEqual(self.native.call_count, 0)
+        self.assertFalse(self.sent)
+
+    def test_native_receipt_must_match_turn_verdict_and_digest(self):
+        base = self.prepare("claude")
+        cases = [
+            (dict(base, native_receipt=dict(base["native_receipt"], turn="T2")), ("T", "DONE", self.reply),
+             "Missing current native receipt"),
+            (dict(base, native_receipt=dict(base["native_receipt"], sha256="0" * 64)), ("T", "DONE", self.reply),
+             "Missing current native receipt"),
+            (dict(base, native_receipt=dict(base["native_receipt"], verdict="BLOCKED")), ("T", "BLOCKED", self.reply),
+             "Missing current native receipt"),
+            (base, ("T", "BLOCKED", self.reply), "Missing current native receipt"),
+            (base, ("T", "DONE", self.reply + " "), "Missing current native receipt"),
+            (dict(base, native_receipt=dict(turn="T", verdict="DONE")), ("T", "DONE", self.reply),
+             "Invalid native receipt"),
+        ]
+        for ticket, report, error in cases:
+            with self.subTest(report=report, error=error):
+                self.save_ticket(ticket)
+                self.native.side_effect = [report, report]
+                self.assertEqual(self.invoke("manual", "--block", BID, code=1), {BID: error})
+        self.assertFalse(self.sent)
+        self.assertFalse((life.ROOT / "releases.jsonl").exists())
+
+    def test_native_reader_failure_blocks_release(self):
+        self.prepare("claude")
+        self.native.side_effect = ValueError("当前轮次与原派发不符")
+        self.assertEqual(self.invoke("manual", "--block", BID, code=1), {BID: "当前轮次与原派发不符"})
+        self.assertFalse(self.sent)
+
+    def test_idle_native_release_keeps_screen_status_and_identity_guards(self):
+        self.prepare("claude")
+        for screen in ("Welcome\n───\n❯ draft\n───", "Welcome\n───\n❯\n───\nAllow this"):
+            self.screen = screen
+            self.assertNotEqual(self.invoke("manual", "--block", BID, code=1).get(BID), "closed")
+        self.screen = "Welcome\n───\n❯\n───"
+        for change in (dict(state="working"), dict(app="codex"),
+                       dict(owner=dict(pid=77, name="claude")), dict(id="job")):
+            with patch.dict(self.status, change):
+                self.assertNotEqual(self.invoke("manual", "--block", BID, code=1).get(BID), "closed")
+        with patch.object(self, "records", self.records * 2):
+            self.assertNotEqual(self.invoke("manual", "--block", BID, code=1).get(BID), "closed")
+        self.verify_thread.side_effect = ValueError("Stale conversation generation · 已阻止操作")
+        self.assertEqual(self.invoke("manual", "--block", BID, code=1),
+                         {BID: "Stale conversation generation · 已阻止操作"})
+        self.assertFalse(self.sent)
+        self.assertFalse((life.ROOT / "releases.jsonl").exists())
+
+    def test_idle_native_release_keeps_task_and_policy_guards(self):
+        self.prepare("claude")
+        other = dict(self.ticket, task="R2", state="submitted")
+        (life.ROOT / "tasks.json").write_text(json.dumps({"R1": self.ticket, "R2": other}))
+        self.assertEqual(self.invoke("manual", "--block", BID, code=1), {BID: "Review outstanding task before release"})
+        other = dict(self.ticket, task="R2", state="reported", member=OLD)
+        (life.ROOT / "tasks.json").write_text(json.dumps({"R1": self.ticket, "R2": other}))
+        self.assertEqual(self.invoke("manual", "--block", BID, code=1),
+                         {BID: "Conversation has an unresolved ticket"})
+        self.save_ticket(self.ticket)
+        self.assertEqual(self.invoke("complete", *TICKET, code=1), {BID: "Retained by cleanup policy"})
+        self.assertEqual(self.native.call_count, 0)
+        self.assertFalse(self.sent)
+
+    def test_done_native_release_ignores_old_screen_receipt(self):
+        self.prepare("claude", state="done")
+        self.screen = SCREEN
+        self.assertEqual(self.invoke("manual", "--block", BID), {BID: "closed"})
+        self.assertEqual(self.native.call_count, 2)
+        self.assertEqual(self.sent, [BID])
+
+    def test_done_native_release_rejects_screen_mismatch_with_new_report(self):
+        self.prepare("claude", state="done")
+        self.screen = SCREEN
+        for changed in (("T2", "DONE", self.reply), ("T", "BLOCKED", self.reply),
+                        ("T", "DONE", self.reply + "!")):
+            with self.subTest(changed=changed):
+                self.native.reset_mock()
+                self.native.side_effect = [("T", "DONE", self.reply), changed]
+                self.assertEqual(self.invoke("manual", "--block", BID, code=1),
+                                 {BID: "Missing current native receipt"})
+                self.assertEqual(self.native.call_count, 2)
+        self.assertFalse(self.sent)
+        self.assertFalse((life.ROOT / "releases.jsonl").exists())
+
+    def test_done_native_ticket_missing_or_invalid_receipt_never_uses_screen(self):
+        base = self.prepare("claude", state="done")
+        self.screen = SCREEN
+        cases = [
+            {k: v for k, v in base.items() if k != "native_receipt"},
+            dict(base, native_receipt="receipt"),
+            dict(base, native_receipt=dict(turn="T", verdict="DONE")),
+            {k: v for k, v in base.items() if k != "conversation_id"},
+            {k: v for k, v in base.items() if k != "generation"},
+            dict(base, state="reported"),
+            dict(base, codex_binding_conflict=True),
+            dict(base, contested_thread_id="other"),
+            dict(base, digest=""),
+        ]
+        for ticket in cases:
+            with self.subTest(ticket=ticket):
+                self.save_ticket(ticket)
+                result = self.invoke("manual", "--block", BID, code=1)
+                self.assertNotEqual(result.get(BID), "closed")
+        self.assertFalse(self.sent)
+        self.assertFalse((life.ROOT / "releases.jsonl").exists())
+
+    def test_done_old_ticket_keeps_screen_receipt_release(self):
+        base = self.prepare("claude", state="done")
+        old = {k: v for k, v in base.items() if k not in ("auto_receipt", "native_receipt")}
+        self.save_ticket(old)
+        self.assertEqual(self.invoke("manual", "--block", BID, code=1), {BID: "Missing current receipt"})
+        self.screen = SCREEN
+        self.assertEqual(self.invoke("manual", "--block", BID), {BID: "closed"})
+        self.assertEqual(self.native.call_count, 0)
+        self.assertEqual(self.sent, [BID])
+
+    def lock_held(self):
+        try:
+            with (life.ROOT / "lock").open() as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        return False
+
+    def test_native_scans_run_outside_registry_lock_and_stamp_inside(self):
+        self.prepare("claude")
+        scans, stamped = [], []
+
+        def scan(ticket, *, path=None):
+            scans.append((path, self.lock_held()))
+            return ("T", "DONE", self.reply)
+
+        def file_stamp(path):
+            stamped.append(self.lock_held())
+            return self.stamp
+
+        self.native.side_effect = scan
+        with patch.dict(life.terminal, file_stamp=file_stamp):
+            self.assertEqual(self.invoke("manual", "--block", BID), {BID: "closed"})
+        self.assertEqual(scans, [(self.stamp[0], False), (self.stamp[0], False)])
+        self.assertEqual(stamped, [False, False, True])
+
+    def test_locked_commit_rejects_state_changed_after_scans(self):
+        ticket = self.prepare("claude", mode="on-completion")
+        original_prepare = life.prepare_release
+
+        def reject(label, change, restore, error):
+            def wrapped(*args, **kwargs):
+                plan = original_prepare(*args, **kwargs)
+                change()
+                return plan
+
+            try:
+                with patch.object(life, "prepare_release", wrapped):
+                    result = self.invoke("complete", *TICKET, code=1)
+            finally:
+                restore()
+            self.assertEqual(result.get(BID), error, label)
+            self.assertFalse(self.sent, label)
+            self.assertFalse((life.ROOT / "releases.jsonl").exists(), label)
+
+        def set_ticket(ticket_value):
+            (life.ROOT / "tasks.json").write_text(json.dumps({"R1": ticket_value}))
+
+        config = self.config.read_text()
+        tasks = (life.ROOT / "tasks.json").read_text()
+        scenarios = [
+            ("ticket changed", lambda: set_ticket(dict(ticket, digest="e" * 64)), lambda: set_ticket(ticket),
+             "Target changed"),
+            ("ticket no longer accepted", lambda: set_ticket(dict(ticket, state="reported")),
+             lambda: set_ticket(ticket), "Review outstanding task before release"),
+            ("registration changed", lambda: self.set_member(state="exiting"),
+             lambda: self.set_member(state="owned"), "Target changed"),
+            ("policy revoked", lambda: self.mode("manual"), lambda: self.config.write_text(config),
+             "Retained by cleanup policy"),
+            ("stamp changed", lambda: setattr(self, "stamp", (self.stamp[0], 9, 9, 9, 9, 9)),
+             lambda: setattr(self, "stamp", (self.stamp[0], 1, 2, 3, 4, 5)), "Native transcript changed"),
+            ("process changed", lambda: self.proc.update(pid=12),
+             lambda: self.proc.update(pid=11), "Process changed"),
+            ("status changed", lambda: self.status.update(state="working"),
+             lambda: self.status.update(state="idle"), "Not ready for release"),
+            ("draft arrived", lambda: setattr(self, "screen", "Welcome\n───\n❯ draft\n───"),
+             lambda: setattr(self, "screen", "Welcome\n───\n❯\n───"), "No verified empty prompt"),
+            ("occupant changed", lambda: setattr(self.verify_thread, "side_effect",
+                                                 ValueError("Stale conversation generation · 已阻止操作")),
+             lambda: setattr(self.verify_thread, "side_effect", None),
+             "Stale conversation generation · 已阻止操作"),
+        ]
+        for label, change, restore, error in scenarios:
+            with self.subTest(label=label):
+                reject(label, change, restore, error)
+                self.assertEqual((life.ROOT / "tasks.json").read_text(), tasks, label)
+                self.assertEqual(self.invoke("list")[0]["state"], "owned", label)
+
+    def set_member(self, **changes):
+        with life.registry() as (members, save):
+            members[BID].update(changes)
+            save()
+
+    def test_concurrent_release_holds_block_lock_and_sends_exit_once(self):
+        self.prepare("claude")
+        original_prepare = life.prepare_release
+        other = []
+
+        def wrapped(*args, **kwargs):
+            plan = original_prepare(*args, **kwargs)
+            other.append(self.invoke("manual", "--block", BID, code=1))
+            return plan
+
+        with patch.object(life, "prepare_release", wrapped):
+            self.assertEqual(self.invoke("manual", "--block", BID), {BID: "closed"})
+        self.assertEqual(other, [{BID: "inspect"}])
+        self.assertEqual(self.sent, [BID])
+
+    def test_file_stamp_failure_blocks_release_before_journal(self):
+        self.prepare("claude")
+        calls = []
+
+        def file_stamp(path):
+            calls.append(path)
+            if len(calls) == 3:
+                raise OSError("stamp unavailable")
+            return self.stamp
+
+        with patch.dict(life.terminal, file_stamp=file_stamp):
+            self.assertEqual(self.invoke("manual", "--block", BID, code=1), {BID: "inspect"})
+        self.assertEqual(len(calls), 3)
+        self.assertFalse(self.sent)
+        self.assertFalse((life.ROOT / "releases.jsonl").exists())
+        self.assertEqual(life.load_records("members.json")[0][BID]["state"], "owned")
+
+    def test_source_stamp_failure_blocks_release_before_journal(self):
+        self.prepare("claude")
+        with patch.dict(life.terminal, source_stamp=unittest.mock.Mock(
+                side_effect=sqlite3.OperationalError("index unavailable"))):
+            self.assertEqual(self.invoke("manual", "--block", BID, code=1), {BID: "Native receipt unavailable"})
+        self.assertFalse(self.sent)
+        self.assertFalse((life.ROOT / "releases.jsonl").exists())
+
+    def test_old_ticket_release_never_reads_native_stamp(self):
+        base = self.prepare("claude", state="done")
+        old = {k: v for k, v in base.items() if k not in ("auto_receipt", "native_receipt")}
+        self.save_ticket(old)
+        self.screen = SCREEN
+        stamp = unittest.mock.Mock(side_effect=AssertionError("stamp read"))
+        with patch.dict(life.terminal, source_stamp=stamp, file_stamp=stamp):
+            self.assertEqual(self.invoke("manual", "--block", BID), {BID: "closed"})
+        stamp.assert_not_called()
+        self.native.assert_not_called()
+        self.assertEqual(self.sent, [BID])
+
+
 class LifecycleTests(RexFixture):
     def test_create_integration_and_reuse_revokes_first_team(self):
         self.mode()
@@ -357,6 +955,78 @@ class LifecycleTests(RexFixture):
         self.mode("manual")
         self.invoke("complete", *TICKET, code=1)
         self.assertEqual(self.sent, [BID])
+
+    def test_open_conversation_in_another_block_prevents_exit(self):
+        self.mode()
+        self.create()
+        tickets = dict(R1=dict(cli="claude", member=BID, state="accepted", conversation_id="same"),
+                       R2=dict(cli="claude", member=OLD, state="reported", conversation_id="same"))
+        (life.ROOT / "tasks.json").write_text(json.dumps(tickets))
+        self.assertIn("Conversation", self.invoke("complete", *TICKET, code=1)[BID])
+        self.assertFalse(self.sent)
+        self.assertFalse((life.ROOT / "releases.jsonl").exists())
+
+    def test_manual_block_dispatched_member_cannot_skip_conversation_mutex(self):
+        self.create()
+        tickets = dict(R1=dict(cli="claude", member=BID, state="accepted", conversation_id="same"),
+                       R2=dict(cli="claude", member=OLD, state="reported", conversation_id="same"))
+        (life.ROOT / "tasks.json").write_text(json.dumps(tickets))
+        self.assertIn("Conversation", self.invoke("manual", "--block", BID, code=1)[BID])
+        self.assertFalse(self.sent)
+        self.assertFalse((life.ROOT / "releases.jsonl").exists())
+
+    def test_manual_block_dispatched_member_verifies_bound_conversation(self):
+        self.create()
+        ticket = dict(member=BID, state="accepted", thread_id="original")
+        (life.ROOT / "tasks.json").write_text(json.dumps({"R1": ticket}))
+        calls = []
+
+        def drift(row, deadline):
+            calls.append(row)
+            raise ValueError("Changed thread")
+
+        with patch.dict(life.identity, verify=drift):
+            self.assertEqual(self.invoke("manual", "--block", BID, code=1), {BID: "Changed thread"})
+        self.assertEqual(calls, [ticket])
+        self.assertFalse(self.sent)
+        self.assertFalse((life.ROOT / "releases.jsonl").exists())
+
+    def test_manual_block_releases_undispatched_idle_member(self):
+        self.create()
+        self.status["state"] = "idle"
+        self.screen = "Welcome\n───\n❯\n───"
+        self.assertEqual(self.invoke("manual", "--block", BID), {BID: "closed"})
+        self.assertEqual(self.sent, [BID])
+
+    def test_manual_block_rejects_stale_ticket_binding(self):
+        self.create()
+        (life.ROOT / "tasks.json").write_text(json.dumps({"R2": dict(member=BID, state="accepted")}))
+        self.assertIn("Missing bound task", self.invoke("manual", "--block", BID, code=1)[BID])
+        self.assertFalse(self.sent)
+
+    def test_thread_mismatch_stops_exit_before_journaling(self):
+        self.mode()
+        self.create()
+        ticket = dict(member=BID, state="accepted", thread_id="original")
+        (life.ROOT / "tasks.json").write_text(json.dumps({"R1": ticket}))
+        with patch.object(life, "verify_thread", side_effect=ValueError("Changed thread")) as verify:
+            self.invoke("complete", *TICKET, code=1)
+            self.assertEqual(verify.call_args.args[0], ticket)
+        self.assertFalse(self.sent)
+        self.assertFalse((life.ROOT / "releases.jsonl").exists())
+
+    def test_completed_codex_removes_only_its_pending_start(self):
+        self.mode()
+        self.create()
+        with life.registry() as (members, save):
+            members[BID]["cli"] = "codex"
+            save()
+        self.status["app"] = "codex"
+        self.screen = SCREEN.replace("❯", "›")
+        path = life.ROOT / "codex-starts.json"
+        path.write_text(json.dumps({BID: dict(team=self.setup.team, task="R1"), OLD: dict(team="other")}))
+        self.assertEqual(self.invoke("complete", *TICKET), {BID: "closed"})
+        self.assertEqual(json.loads(path.read_text()), {OLD: dict(team="other")})
 
     def test_completion_only_once_and_never_reused(self):
         self.mode()

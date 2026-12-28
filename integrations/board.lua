@@ -1,11 +1,24 @@
 -- Load with dofile(path .. "/integrations/board.lua")(path) from init.lua.
-return function(root)
+return function(root, keys)
+  keys = keys or {}
   local script = root .. "/scripts/board.py"
   local label = "rex-collab-board"
   local sidebar = "rex-collab-sidebar"
 
-  local function verified_board(block, flag)
-    local handle = assert(rex.block(block.block_id))
+  local function pane(sid, bid)
+    if type(rex.block) == "function" then return assert(rex.block(bid)) end
+    local function call(method)
+      return rex.call("block.method", {session_id = sid, block_id = bid, method = method})
+    end
+    return {
+      process = function() return call("process") end,
+      size = function() return call("size") end,
+      close = function() return rex.call("block.close", {session_id = sid, block_id = bid}) end,
+    }
+  end
+
+  local function verified_board(sid, block, flag)
+    local handle = pane(sid, block.block_id)
     local proc = handle:process().foreground
     assert(proc and proc.name:lower():match("^python[%d.]*$"), "Unexpected board process")
     local result = rex.exec({"/bin/ps", "-ww", "-p", tostring(proc.pid), "-o", "command="})
@@ -27,12 +40,12 @@ return function(root)
             local block = layer.blocks[1]
             if layer.kind == "floating" and #layer.blocks == 1 and block.label == label then
               -- A label alone cannot identify a process that is safe to close.
-              return verified_board(block, "--watch"):close()
+              return verified_board(ctx.session_id, block, "--watch"):close()
             end
           end
         end
       end
-      local proc = ctx.block_id and rex.block(ctx.block_id)
+      local proc = ctx.block_id and pane(sid, ctx.block_id)
       local ok, info = pcall(function() return proc:process() end)
       local cwd = ok and info.foreground and info.foreground.cwd or nil
       return rex.call("session.new_layer", {
@@ -48,7 +61,6 @@ return function(root)
       })
     end,
   })
-  rex.bind("ctrl+a>b", "rex_collab_board")
 
   local function leaf(node, bid)
     if node.block_id == bid then return node end
@@ -63,7 +75,7 @@ return function(root)
         tiled = layer
         for _, block in ipairs(layer.blocks) do
           if block.label == sidebar then
-            local handle = verified_board(block, "--sidebar")
+            local handle = verified_board(ctx.session_id, block, "--sidebar")
             if mode == "show" then return "present", block.block_id end
             handle:close()
             return "closed"
@@ -78,7 +90,7 @@ return function(root)
     end
     if mode == "hide" then return "absent" end
     if not anchor then return "no_terminal" end
-    local handle = assert(rex.block(anchor))
+    local handle = pane(ctx.session_id, anchor)
     local size = handle:size()
     local layout = tiled.layout
     -- Unvisited tabs report a synthetic 80x24 until the first client measures them.
@@ -114,8 +126,11 @@ return function(root)
   end
 
   local function calibrate(sizes, all, results)
-    -- The desktop equalizes visible splits asynchronously. Wait once, outside pcall.
-    if next(sizes) then rex.sleep(0.25) end
+    -- The desktop equalizes visible splits asynchronously. rex.sleep is unavailable in config actions.
+    if next(sizes) then
+      local waited = rex.exec({"/bin/sleep", "0.25"})
+      assert(waited and waited.ok, "Sidebar wait failed")
+    end
     for wid, params in pairs(sizes) do
       local ok, err = pcall(rex.call, "session.resize_pane", params)
       if not ok then
@@ -200,6 +215,8 @@ return function(root)
       return "focused"
     end,
   })
-  rex.bind("ctrl+a>t", "rex_collab_sidebar")
-  rex.bind("ctrl+a>f", "rex_collab_sidebar_focus")
+
+  if keys.board then rex.bind(keys.board, "rex_collab_board") end
+  if keys.sidebar then rex.bind(keys.sidebar, "rex_collab_sidebar") end
+  if keys.sidebar_focus then rex.bind(keys.sidebar_focus, "rex_collab_sidebar_focus") end
 end

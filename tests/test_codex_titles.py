@@ -27,7 +27,9 @@ class DispatchTests(unittest.TestCase):
                                [(tid, "codex-tui", "/repo", text, created, None, archived)] * copies)
                 with patch.object(titles, "codex_db", return_value=db), patch.object(titles, "set_name") as name, \
                         patch.object(titles.time, "sleep"):
-                    titles.name_thread(row, {}, 10)
+                    match = titles.find_thread(row, 10, wait=True)
+                    if match.get("thread"):
+                        titles.name_thread(row, {}, match)
                     if allowed:
                         name.assert_called_once_with(tid, "[Rex] repo · Focus")
                     else:

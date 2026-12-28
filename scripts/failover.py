@@ -20,18 +20,14 @@ helpers = runpy.run_path(str(Path(__file__).with_name("wait-team.py")))
 full_id = helpers["full_id"]
 read_rex = helpers["read_rex"]
 DEFAULT_ROOT = Path(tempfile.gettempdir()) / f"rex-collab-{os.getuid()}"
-TASK = r"[A-Za-z0-9_-]{1,64}"
+TASK = helpers["common"]["TASK"]
+require = helpers["common"]["require"]
 QUOTA = re.compile(
     r"(?:(?:you have |you've )?(?:exceeded|reached) (?:your |the )?(?:model |usage )?quota"
     r"|(?:model |usage |account )?quota (?:has been |is )?(?:exhausted|exceeded)"
     r"|(?:model )?usage limit reached|(?:模型)?(?:配额|额度)已(?:耗尽|用完))"
     r"(?:[.!。]|[. ]+Please try again (?:in|after) [\w :+-]+\.?)?", re.I
 )
-
-
-def require(condition, message):
-    if not condition:
-        raise ValueError(message)
 
 
 def task_file(root, source, task):
@@ -253,10 +249,10 @@ def monitor(args, root, brief):
         ticket = "R" + secrets.token_hex(6)
         message = handoff(args.role, args.task, ticket, brief)
         claim.write_text("claimed " + ticket)
-        remaining = deadline - time.monotonic()
-        require(remaining > 0, "Expired")
-        subprocess.run(["rex", "--autostart=false", "send", "--submit", "-s", session, "-b", target],
-                       input=message, text=True, check=True, timeout=remaining, capture_output=True)
+        def recheck():
+            require(status(deadline, session, target)[0] == dest[0], "Standby changed during paste")
+
+        helpers["common"]["submit"](deadline, session, target, message, recheck)
         emit("submitted", ticket=ticket, evidence="stop" if hook else "rex")
         while True:
             now, report = status(deadline, session, target)

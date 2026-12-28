@@ -26,6 +26,19 @@ class WaitTests(unittest.TestCase):
                                  '{"foreground":{"pid":1}}']
         return team.observe(sid, a, "R42", 99, follow=follow, on_display=on_display)
 
+    def test_codex_quota_footer_after_scrolled_report(self):
+        body = "• Match checked\n[R42 DONE]\n"
+        warning = "⚠ weekly limit: 18% left · /status"
+        self.assertEqual(self.sample(body + warning), "report")
+        reset = "⚠ weekly limit: 14% left · resets at 8:52 PM on 27 Dec · /status"
+        self.assertEqual(self.sample(body + reset), "report")
+        pair = "[R42 DONE] [result] checked [/]\n[R42 DONE]\n"
+        self.assertEqual(self.sample("• Evidence\n" + pair + warning), "report")
+        self.assertEqual(self.sample("› Task\n" + pair + warning), "pending")
+        self.assertEqual(self.sample(body + "unrelated"), "pending")
+        self.assertEqual(self.sample(body + warning + "\n› new task"), "pending")
+        self.assertEqual(self.sample(body + warning, app="claude-code"), "pending")
+
     def test_echo_and_earlier_task_are_not_reports(self):
         self.assertEqual(self.sample("› [R42 DONE] echo\n• [R41 DONE] old"), "pending")
         self.assertEqual(self.sample("• [R42 DONE] result", "working"), "pending")

@@ -1,5 +1,6 @@
 """Compact multi-run view for the board watch loop."""
 
+from copy import deepcopy
 import curses
 import os
 
@@ -11,13 +12,61 @@ from board_tree import (ATTENTION, BOLD, CLOSED, DIM, SPINNER, Tree, elapsed,
 
 class Sidebar(Tree):
     current_member = None
+    _drawn = None
+    _dirty = True
+
+    def invalidate(self):
+        self._dirty = True
 
     def key(self, key):
         handled = super().key(key)
         # Opening details or folding a branch also expresses a choice of ticket.
         if handled:
             self.moved = True
+            self._dirty = True
         return handled
+
+    def _clock_key(self, rows, size, now):
+        h, w = size
+        if self.details or h < 1 or w < 2:
+            return ()
+        width = w - 1
+        spin = None
+        timers = []
+        for row in rows:
+            mark = target_label(row)
+            state = row["state"]
+            if ((mark and (mark != "状态未知" or state in CLOSED + ("reported",)))
+                    or state in CLOSED or state == "reported"):
+                continue
+            if width >= 16 and isinstance(row.get("created"), (int, float)):
+                timers.append(elapsed(row["created"], now))
+            if (spin is None and not mark and state not in ATTENTION
+                    and row.get("live") not in ("blocked", "error")
+                    and not live_hint(row) and state != "submitted"):
+                spin = int(now / 0.15) % len(SPINNER)
+        return spin, tuple(timers)
+
+    def _frame_key(self, rows, runs, history, local, message, now, size):
+        return (
+            self.current_member, self.selected, self.details, self.page,
+            self.top, self.moved, tuple(sorted(self.expanded.items())),
+            bool(history), bool(local), message, tuple(size),
+            rows, runs, self._clock_key(rows, size, now),
+        )
+
+    def _remember(self, rows, runs, history, local, message, now, size):
+        frame = self._frame_key(rows, runs, history, local, message, now, size)
+        # A change in the spinner or timer alone needs no new copy of the registry.
+        if self._drawn and self._drawn[:-1] == frame[:-1]:
+            self._drawn = self._drawn[:-1] + frame[-1:]
+        else:
+            self._drawn = deepcopy(frame)
+        self._dirty = False
+
+    def needs_draw(self, rows, runs, history, local, message, now, size):
+        """Return True only when the next draw would change visible output."""
+        return self._dirty or self._frame_key(rows, runs, history, local, message, now, size) != self._drawn
 
     def _groups(self, rows):
         by_id = {row["task"]: row for row in rows}
@@ -77,7 +126,7 @@ class Sidebar(Tree):
 
         opened = self.expanded.get(task, state not in CLOSED + ("reported",) and not mark)
         prefix = ("▾ " if opened else "▸ ") + icon + " "
-        duration = elapsed(row.get("created"), end)
+        duration = "" if hint and row.get("live") == "-" else elapsed(row.get("created"), end)
         if width < 16:
             duration = ""
         marker = "◉ " if task == self.current else ""
@@ -114,6 +163,7 @@ class Sidebar(Tree):
                 "review": ("待验收", self.yellow), "blocked": ("需处理", self.red),
                 "done": ("已结清", self.green), "closed": ("已关闭", DIM),
                 "interrupted": ("已中断", self.red), "unknown": ("状态未知", self.yellow),
+                "paused": ("待核实", self.yellow),
             }[phase]
             total = group_total(group)
             badge = f" {count}/{total} {name}" if width >= 18 else ""
@@ -154,6 +204,7 @@ class Sidebar(Tree):
         groups = self._groups(rows)
         h, w = screen.getmaxyx()
         if h < 1 or w < 2:
+            self._remember(rows, runs, history, local, message, now, (h, w))
             return
         width = w - 1
         height = max(1, h - int(h >= 3) - int(h >= 5))
@@ -184,6 +235,12 @@ class Sidebar(Tree):
             lines = planning[:height] or [[("No tickets.", DIM)]]
             keys = "Tab Scope  H History Esc Back Q"
 
+        selected = next((r for r in rows if r["task"] == self.selected), None)
+        if ui.can_settle(selected):
+            keys = "M 核验结清  ↑↓ Space Enter Esc H Q"
+        elif history and selected:
+            keys = ui.restore_hint(selected) + "  ↑↓ Space H Q"
+
         for y, line in enumerate(lines):
             x = 0
             for text, attr in line:
@@ -194,3 +251,4 @@ class Sidebar(Tree):
             ui.put(screen, h - 2, 0, ui.clean(message) or status, BOLD if message else DIM)
         if h >= 3:
             ui.put(screen, h - 1, 0, ui.clean(message) if message and h < 5 else keys, DIM)
+        self._remember(rows, runs, history, local, message, now, (h, w))

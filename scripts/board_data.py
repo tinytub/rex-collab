@@ -1,6 +1,6 @@
 """Read the task registry and sample Rex metadata without touching panes."""
 
-from concurrent.futures import ThreadPoolExecutor, wait
+from functools import cache
 import json
 from pathlib import Path
 import re
@@ -8,11 +8,31 @@ import runpy
 import subprocess
 import time
 
-life = runpy.run_path(str(Path(__file__).with_name("release-team.py")))
-require = life["require"]
+if __package__:
+    from . import board_common
+else:
+    import board_common
+
+require = board_common.require
+TASK = board_common.TASK
+ROOT = Path.home() / ".local/state/rex-collab"
+ERRORS = (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError)
+
+
+@cache
+def _release_life():
+    return runpy.run_path(str(Path(__file__).with_name("release-team.py")))
+
+
+life = {
+    "ROOT": ROOT,
+    "ERRORS": ERRORS,
+    "full_id": board_common.full_id,
+    "read": board_common.read_rex,
+}
 TIMEOUT = 4
 WORKERS = 4
-CLOSED = ("accepted", "resolved")
+CLOSED = board_common.CLOSED
 TEXT = ("team", "role", "project", "cli", "member", "session", "state", "scope", "check")
 
 
@@ -41,7 +61,7 @@ def _read(name):
 def load_runs():
     runs = _read("runs.json")
     for key, run in runs.items():
-        require(isinstance(run, dict) and re.fullmatch(life["fail"]["TASK"], key)
+        require(isinstance(run, dict) and re.fullmatch(TASK, key)
                 and all(isinstance(run.get(k), str) and run[k] for k in ("title", "project"))
                 and run.get("phase") in ("planning", "working", "review", "writing", "done")
                 and isinstance(run.get("summary", ""), str)
@@ -54,15 +74,15 @@ def load_runs():
 def load_tasks():
     tasks = _read("tasks.json")
     for ticket, row in tasks.items():
-        require(isinstance(row, dict) and re.fullmatch(life["fail"]["TASK"], ticket)
+        require(isinstance(row, dict) and re.fullmatch(TASK, ticket)
                 and row.get("task") == ticket, "Invalid tasks.json ticket")
         for key in TEXT:
             require(isinstance(row.get(key), str) and row[key].strip(), f"{ticket}: invalid {key}")
         for key in ("note", "evidence", "baseline", "result"):
             require(isinstance(row.get(key, ""), str), f"{ticket}: invalid {key}")
-        for key in ("run_id", "replaces"):
+        for key in ("run_id", "replaces", "continues"):
             if key in row:
-                require(isinstance(row[key], str) and re.fullmatch(life["fail"]["TASK"], row[key]),
+                require(isinstance(row[key], str) and re.fullmatch(TASK, row[key]),
                         f"{ticket}: invalid {key}")
         for key in ("reported_at", "closed_at"):
             require(type(row.get(key, 0)) is int, f"{ticket}: invalid {key}")
@@ -91,7 +111,9 @@ def _check_target(row, deadline, endpoint):
     block = view["block"]
     require(view["session_id"] == row["session"] and block["block_id"] == bid
             and block["label"] == row["role"], "Original block changed")
-    life["pinned_process"](deadline, row, bid)
+    release = _release_life()
+    release["pinned_process"](deadline, row, bid)
+    release["verify_thread"](row, deadline)
     return life["full_id"](block["window_id"], "window")
 
 
@@ -103,7 +125,7 @@ def verify_target(row):
     def assignment(item):
         keys = ("task", "team", "role", "project", "cli", "member", "session", "scope", "check", "writes",
                 "baseline", "created", "endpoint", "pid", "name", "path", "cwd", "digest", "delivery",
-                "run_id", "replaces")
+                "run_id", "replaces", "continues", "thread_id", "conversation_id", "generation")
         return tuple(item.get(key) for key in keys)
 
     def check_ticket():
@@ -171,6 +193,8 @@ def target_states(tasks):
 
 
 def sample(rows):
+    from concurrent.futures import ThreadPoolExecutor, wait
+
     active = {row["task"]: row for row in rows if row["state"] not in CLOSED}
     result = dict.fromkeys(active, "unknown")
     if not active:

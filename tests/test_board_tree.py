@@ -118,6 +118,35 @@ class TreeTests(unittest.TestCase):
         self.assertIn("1 running", body)
         self.assertNotIn("✓", body)
 
+    def test_old_working_run_only_waiting_or_reported_implies_no_running_worker(self):
+        self.rows = [
+            make_row(task="R0", role="agent-0", scope="范围0", run_id="one", created=100,
+                     state="acknowledged", live="done", events=[event(1, "progress-0")]),
+            make_row(task="R1", role="agent-1", scope="范围1", run_id="one", created=100,
+                     state="acknowledged", live="offline", events=[event(1, "progress-1")]),
+        ]
+        body = self.frame()
+        for text in ("paused", "checking receipt", "offline", "progress-0", "progress-1"):
+            self.assertIn(text, body)
+        for text in ("running", "working", "✓"):
+            self.assertNotIn(text, body)
+        for row in self.rows:
+            row.update(state="reported", reported_at=103, result="待核实")
+        body = self.frame()
+        self.assertIn("review", body)
+        self.assertIn("progress-0", body)
+        self.assertNotIn("running", body)
+        self.assertNotIn("✓", body)
+        for row in self.rows:
+            row.update(state="submitted", live="done", result="")
+        body = self.frame()
+        self.assertIn("paused", body)
+        self.assertNotIn("running", body)
+        self.rows[0].update(state="acknowledged", live="working")
+        body = self.frame()
+        self.assertIn("1 running", body)
+        self.assertIn("progress-0", body)
+
     def test_done_run_includes_summary_and_separates_resolved(self):
         self.run.update(phase="done", finished_at=112, summary="两组续航达标")
         for row in self.rows:
@@ -231,6 +260,11 @@ class TreeTests(unittest.TestCase):
         rows[1].update(state="acknowledged", live="error")
         self.assertEqual(group_status(rows), ("blocked", 1))
         rows[1].update(state="acknowledged", live="ACK")
+        self.assertEqual(group_status(rows), ("working", 1))
+        for live in ("done", "offline", "inspect", "unknown", "idle"):
+            rows[1].update(state="acknowledged", live=live)
+            self.assertEqual(group_status(rows), ("paused", 1))
+        rows[1].update(state="acknowledged", live="working")
         self.assertEqual(group_status(rows), ("working", 1))
         for row in rows:
             row["state"] = "accepted"
