@@ -38,7 +38,7 @@ jobs:
 
           latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
           if [[ $latest == "$tag" ]]; then
-            echo "Already published $tag. Retrying sync."
+            echo "Already published $tag."
             exit 0
           fi
           [[ $latest =~ $stable && $(printf '%s\n' "$latest" "$tag" | sort -V | tail -1) == "$tag" ]] ||
@@ -52,12 +52,3 @@ jobs:
             args=(--notes-file "$notes")
           fi
           gh release create "$tag" --verify-tag --latest --title "rex-collab $tag" "${args[@]}"
-
-      - name: Request dotfiles sync
-        env:
-          GH_TOKEN: ${{ secrets.DOTFILES_DISPATCH_TOKEN }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          : "${GH_TOKEN:?Set DOTFILES_DISPATCH_TOKEN and rerun this job}"
-          gh api --silent -X POST repos/tinytub/dotfiles/actions/workflows/update-rex-collab.yml/dispatches -f ref=lazyvim
