@@ -1,0 +1,63 @@
+name: Release
+
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+
+permissions:
+  contents: write
+
+concurrency: rex-collab-release
+
+jobs:
+  release:
+    if: github.repository == 'tinytub/rex-collab' && github.event.created && !github.event.deleted
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Publish stable release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag=$GITHUB_REF_NAME
+          stable='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+          [[ $tag =~ $stable ]] || { echo "Invalid version: $tag"; exit 1; }
+          [[ $(git rev-parse "refs/tags/$tag^{commit}") == "$GITHUB_SHA" ]]
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main || { echo "Tag is outside main"; exit 1; }
+          git ls-tree -rtz --name-only "$GITHUB_SHA" |
+            while IFS= read -r -d '' entry; do
+              [[ ${entry##*/} != .planning ]] || { echo "Tag contains .planning"; exit 1; }
+            done
+
+          latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+          if [[ $latest == "$tag" ]]; then
+            echo "Already published $tag. Retrying sync."
+            exit 0
+          fi
+          [[ $latest =~ $stable && $(printf '%s\n' "$latest" "$tag" | sort -V | tail -1) == "$tag" ]] ||
+            { echo "Refusing to replace $latest with $tag"; exit 1; }
+          git merge-base --is-ancestor "refs/tags/$latest" "$GITHUB_SHA" || { echo "Release history diverged"; exit 1; }
+
+          notes=".github/releases/$tag.md"
+          args=(--generate-notes)
+          if [[ -f $notes ]]; then
+            [[ -s $notes && ! -L $notes ]] || { echo "Invalid notes: $notes"; exit 1; }
+            args=(--notes-file "$notes")
+          fi
+          gh release create "$tag" --verify-tag --latest --title "rex-collab $tag" "${args[@]}"
+
+      - name: Request dotfiles sync
+        env:
+          GH_TOKEN: ${{ secrets.DOTFILES_DISPATCH_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          : "${GH_TOKEN:?Set DOTFILES_DISPATCH_TOKEN and rerun this job}"
+          gh api --silent -X POST repos/tinytub/dotfiles/actions/workflows/update-rex-collab.yml/dispatches -f ref=lazyvim
