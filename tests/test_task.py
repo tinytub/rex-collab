@@ -176,6 +176,15 @@ class TaskTests(RexFixture):
             task.update_run("work", "done", summary="not yet")
         self.assertEqual(task.record("R2", "accept", note="verified")["state"], "accepted")
 
+    def test_only_board_caption_is_truncated(self):
+        self.pending_native()
+        caption = "a" * 161
+        reply = f"[R2 DONE] [result] {caption} [/]\n" + "evidence\n" * 100 + "[R2 DONE]"
+        self.native.return_value = ("turn", "DONE", reply)
+        row = task.resume("R2", 0)
+        self.assertEqual(row["result"], caption[:160])
+        self.assertEqual(row["native_receipt"], task.terminal["receipt"]("turn", "DONE", reply))
+
     def test_native_error_is_not_a_failed_reply_or_screen_fallback(self):
         self.pending_native()
         self.status["state"] = "error"

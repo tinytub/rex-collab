@@ -96,9 +96,9 @@ def prepare_review(view, anchor, groups, base, language):
             "Do not write, run tests, approve prompts, delegate, contact others or use Rex. "
             "The coordinator runs tests. Report only in this pane. At the first confirmed finding "
             f"or about every 3 minutes, emit [{task} PROGRESS] 1 plus evidence and remaining scope. "
-            "Increase the number each time and continue the full review. Finish in two short lines plus a receipt, "
-            f"in {language}, without names or local paths. Start with [{task} DONE] and verdict, "
-            f"then evidence. If blocked start with [{task} BLOCKED] and reason. "
+            "Increase the number each time and continue the full review. "
+            f"Report in {language} without names or local paths. Start with [{task} DONE] and verdict, "
+            f"or [{task} BLOCKED] and reason. Include all findings, supporting evidence and verification gaps. "
             "Repeat the bracketed status by itself on the final line."
         )
     return {"base": commit, "tasks": tasks}

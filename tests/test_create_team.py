@@ -253,6 +253,8 @@ class RexTeamTests(unittest.TestCase):
             self.assertIn("git diff " + "a" * 40 + " --", prompt)
             self.assertIn(f"[{tasks[role]} PROGRESS] 1", prompt)
             self.assertIn("continue the full review", prompt)
+            self.assertNotIn("two short lines", prompt)
+            self.assertIn("all findings", prompt)
             self.assertIn("Chinese", prompt)
             self.assertNotIn("topic", prompt)
             self.assertNotIn(os.getcwd(), prompt)

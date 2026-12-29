@@ -95,6 +95,9 @@ class FailoverTests(unittest.TestCase):
         args, kwargs = self.send.call_args_list[0]
         self.assertEqual(args[0][-4:], ["-s", self.args.session, "-b", self.args.standby])
         self.assertIn("approved scope", kwargs["input"])
+        self.assertNotIn("two short lines", kwargs["input"])
+        self.assertNotIn("on the second line", kwargs["input"])
+        self.assertIn("all findings", kwargs["input"])
         self.assertNotIn("private pane text", kwargs["input"])
         with self.assertRaises(FileExistsError):
             self.simulate()
